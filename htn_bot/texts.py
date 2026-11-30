@@ -1,0 +1,416 @@
+"""همه‌ی متن‌های ربات در یک جا (لحن: رسمی، کوتاه و صمیمی)."""
+from __future__ import annotations
+
+import html
+from collections.abc import Sequence
+
+from .dates import format_datetime, to_persian_digits
+from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Field, Status
+
+_RULE = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
+
+# ---------- دکمه‌ها ----------
+BTN_MENU_REGISTER = "📝 ثبت درخواست عضویت"
+BTN_MENU_STATUS = "📋 وضعیت درخواست من"
+BTN_FEEDBACK = "💬 پیشنهاد و انتقاد"
+BTN_SHOW_RULES = "📜 قوانین"
+BTN_HOME = "🏠 منوی اصلی"
+BTN_ADMIN_PANEL = "🗂 پنل مدیریت"
+BTN_ACCEPT_TERMS = "✅ می‌پذیرم و ادامه می‌دهم"
+BTN_BACK = "🔙 قبلی"
+BTN_CANCEL = "✖️ انصراف"
+BTN_SKIP = "⏭ ندارم"
+BTN_CONFIRM_SUBMIT = "✅ تأیید و ارسال"
+BTN_RESTART = "🔄 از نو"
+BTN_APPROVE = "✅ تأیید"
+BTN_REJECT = "❌ رد"
+BTN_CONTACT = "📱 ارسال شماره‌ی من"
+BTN_CONTACT_SKIP = "⏭ فعلاً نه"
+
+# ---------- منوی اصلی ----------
+WELCOME = (
+    "سلام و خوش آمدید 🌿\n"
+    "<b>Hamadan Tech Network</b>\n"
+    "<i>Learn · Build · Connect · Grow</i>\n\n"
+    "لطفاً از منوی زیر ادامه دهید."
+)
+MENU_HINT = "🏠 <b>منوی اصلی</b>\nلطفاً از گزینه‌های زیر استفاده کنید."
+STALE_BUTTON = "این دکمه دیگر فعال نیست. از منوی اصلی ادامه دهید."
+CANCELLED = "فرآیند لغو شد."
+NOTHING_TO_CANCEL = "فرآیند فعالی وجود ندارد."
+ALREADY_APPLIED = "درخواست شما پیش‌تر ثبت شده است. وضعیت آن را از منوی اصلی ببینید."
+NO_APPLICATION = "هنوز درخواستی ثبت نکرده‌اید."
+
+RULES = """📜 <b>قوانین HTN</b>
+
+🎯 <b>هدف</b>
+کامیونیتی تخصصی مهندسی کامپیوتر و نرم‌افزار همدان؛ با هدف یادگیری، تبادل تجربه، اجرای پروژه‌های مشترک، برگزاری ایونت و کارگاه‌های تخصصی، معرفی منابع آموزشی و ایجاد فرصت‌های شغلی و همکاری.
+
+⚖️ <b>شرایط عضویت</b>
+• عضویت رایگان است.
+• ویژه افراد بومی یا ساکن همدان؛ محصلان، دانشجویان و فارغ‌التحصیلان رشته کامپیوتر و مهندسی نرم‌افزار.
+• درخواست‌ها از طریق پرسش‌نامه بررسی و توسط مدیریت تأیید می‌شوند.
+• فضای کامیونیتی تخصصی است و با نظارت مدیران اداره می‌شود.
+• اشتراک‌گذاری کتاب، منابع آموزشی، ابزارها، مهارت‌ها و سورس‌کدهای مفید آزاد است.
+
+💙 خوشحال می‌شویم عضوی از این شبکه تخصصی باشید!
+
+<b>Learn · Build · Connect · Grow</b>"""
+
+def my_status(app: Application) -> str:
+    number, when = to_persian_digits(app.id), format_datetime(app.created_at)
+    if app.status is Status.APPROVED:
+        body = "تأیید شده است. به HTN خوش آمدید! 🎉"
+    elif app.status is Status.REJECTED:
+        body = "این بار تأیید نشد. می‌توانید دوباره درخواست دهید."
+    else:
+        body = "در حال بررسی است. ⏳"
+    return f"{STATUS_ICONS[app.status]} <b>درخواست #{number}</b>\n{body}\n📅 {when}"
+
+
+# ---------- مراحل پرسش‌نامه ----------
+ASK_NAME = "👤 <b>نام و نام خانوادگی</b> خود را بنویسید:"
+ASK_DEGREE = "🎓 <b>مقطع تحصیلی</b> شما؟"
+ASK_FIELD = "💼 <b>رشته یا حوزه‌ی فعالیت</b> شما؟\n<i>مثلاً: مهندسی نرم‌افزار، گرافیک</i>"
+ASK_PLACE = "🏫 در کدام <b>دانشگاه یا مجموعه</b> تحصیل یا فعالیت می‌کنید؟"
+ASK_PLACE_CUSTOM = "🏫 نام <b>دانشگاه یا محل فعالیت</b> را بنویسید:"
+ASK_RESIDENT = "📍 آیا <b>ساکن همدان</b> هستید؟"
+ASK_SKILLS = "🛠 با چه <b>مهارت‌ها و ابزارهایی</b> کار می‌کنید؟\n<i>مثلاً: React، Python، Figma</i>"
+ASK_EXPERIENCE = "🎯 <b>سطح تجربه</b> شما؟"
+ASK_LINKS = "🔗 لینک <b>گیت‌هاب، لینکدین یا نمونه‌کار</b> (اختیاری)"
+ASK_BENEFIT = "💡 چگونه می‌توانید به <b>رشد HTN</b> کمک کنید؟"
+SKIPPED_ANSWER = "ندارم"
+
+USE_BUTTONS = "⚠️ لطفاً از دکمه‌های پیام قبل استفاده کنید."
+USE_TEXT = "⚠️ لطفاً پاسخ را به‌صورت متن ارسال کنید."
+
+
+def too_long(limit: int) -> str:
+    return f"⚠️ متن طولانی است؛ حداکثر {to_persian_digits(limit)} کاراکتر."
+
+
+def progress(step: int, total: int) -> str:
+    """نوار پیشرفت بنفش؛ مثلاً «مرحله‌ی ۳ از ۹»."""
+    bar = "🟣" * step + "▫️" * (total - step)
+    return f"{bar}\n<b>مرحله‌ی {to_persian_digits(step)} از {to_persian_digits(total)}</b>"
+
+
+def echo_answer(question_html: str, answer: str) -> str:
+    """پرسش همراه با پاسخ انتخاب‌شده (پس از زدن دکمه)."""
+    return f"{question_html}\n\n✔️ <b>{html.escape(answer)}</b>"
+
+
+SUMMARY_HINT = "اگر همه‌چیز درست است، تأیید و ارسال کنید."
+_SUMMARY_LABELS = (
+    (Field.NAME, "نام", False),
+    (Field.DEGREE, "مقطع", False),
+    (Field.FIELD, "رشته", False),
+    (Field.PLACE, "محل", False),
+    (Field.RESIDENT, "سکونت", False),
+    (Field.SKILLS, "مهارت‌ها", True),
+    (Field.EXPERIENCE, "سطح", False),
+    (Field.LINKS, "لینک‌ها", True),
+    (Field.BENEFIT, "زمینه‌ی همکاری", True),
+)
+
+
+def render_summary(answers: dict[str, str]) -> str:
+    lines = ["📋 <b>مرور نهایی</b>", _RULE]
+    for key, label, own_line in _SUMMARY_LABELS:
+        value = html.escape(answers.get(key) or "-")
+        lines.append(f"<b>{label}:</b>\n{value}" if own_line else f"<b>{label}:</b> {value}")
+    lines += [_RULE, SUMMARY_HINT]
+    return "\n".join(lines)
+
+
+def submitted(application_id: int) -> str:
+    return (
+        "✅ <b>درخواست شما ثبت شد.</b>\n"
+        f"شماره‌ی پیگیری: <b>{to_persian_digits(application_id)}</b>\n"
+        "نتیجه را از همین‌جا به شما اطلاع می‌دهیم. 🌱"
+    )
+
+
+# ---------- نتیجه‌ی بررسی (برای کاربر) ----------
+def approved(invite_link: str, expire_days: int) -> str:
+    return (
+        "🎉 <b>خوش آمدید!</b> درخواست شما تأیید شد.\n\n"
+        f"🔗 لینک ورود (یک‌بارمصرف، {to_persian_digits(expire_days)} روز اعتبار):\n{invite_link}"
+    )
+
+
+REJECTED = (
+    "درخواست شما در این مرحله تأیید نشد. 🙏\n"
+    "برای راهنمایی می‌توانید با مدیران در ارتباط باشید."
+)
+
+# ---------- شماره‌ی تماس ----------
+CONTACT_REQUEST = (
+    "📱 <b>شماره‌ی تماس</b> (اختیاری)\n"
+    "برای هماهنگی رویدادها؛ فقط مدیران آن را می‌بینند."
+)
+CONTACT_SAVED = "✅ ثبت شد. سپاسگزاریم."
+CONTACT_SKIPPED = "بسیار خوب. 🌱"
+CONTACT_NOT_OWN = "⚠️ لطفاً فقط شماره‌ی خودتان را با دکمه‌ی زیر ارسال کنید."
+CONTACT_MEMBERS_ONLY = "این بخش ویژه‌ی اعضای تأییدشده است."
+
+
+def contact_notification(full_name: str, username: str | None, user_id: int, phone: str) -> str:
+    return (
+        "📱 <b>شماره‌ی تماس جدید</b>\n"
+        f"👤 {html.escape(full_name)} | {_mention(username)}\n"
+        f"🆔 <code>{user_id}</code>\n"
+        f"☎️ <code>{html.escape(phone)}</code>"
+    )
+
+
+# ---------- ادمین ----------
+ADMIN_NOT_FOUND = "درخواست یافت نشد."
+ADMIN_ALREADY_REVIEWED = "این درخواست پیش‌تر بررسی شده است."
+ADMIN_INVITE_FAILED = "ساخت لینک دعوت ممکن نشد. دسترسی ادمین بودن ربات در گروه را بررسی کنید."
+ADMIN_APPROVED_TOAST = "تأیید شد."
+ADMIN_REJECTED_TOAST = "رد شد."
+ADMIN_DELIVERY_FAILED = "⚠️ ارسال پیام به کاربر ممکن نشد (احتمالاً ربات را مسدود کرده است)."
+ADMIN_CONTACT_USAGE = "نحوه‌ی استفاده: <code>/contact USER_ID</code>"
+ADMIN_CONTACT_NOT_FOUND = "شماره‌ای برای این کاربر ثبت نشده است."
+
+
+def verdict(approved_: bool, reviewer: str) -> str:
+    mark = "✅ تأیید شد" if approved_ else "❌ رد شد"
+    return f"{mark} توسط {html.escape(reviewer)}"
+
+
+# ---------- کارت درخواست (برای ادمین) ----------
+# رنگ بلاک‌های نقل‌قول (blockquote) را تلگرام از «رنگ نام ربات» برمی‌دارد و از کد قابل تغییر نیست؛
+# برای همین پالت بنفش/سبز با ایموجی و دکمه‌های رنگی ساخته شده است.
+_NUMBER_BADGES = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣")
+
+STATUS_ICONS = {Status.PENDING: "🟣", Status.APPROVED: "🟢", Status.REJECTED: "🔴"}
+STATUS_TITLES = {Status.PENDING: "در انتظار", Status.APPROVED: "تأییدشده", Status.REJECTED: "ردشده"}
+
+
+def _mention(username: str | None) -> str:
+    return f"@{html.escape(username)}" if username else "-"
+
+
+def _answer(app: Application, key: str) -> str:
+    return html.escape(app.answers.get(key) or "-")
+
+
+def _display_name(app: Application) -> str:
+    return html.escape(app.answers.get(Field.NAME) or app.full_name or "-")
+
+
+def _when(app: Application) -> str:
+    return format_datetime(app.created_at) if app.created_at else "-"
+
+
+def number_badge(position: int) -> str:
+    """۱ تا ۹ → ایموجی عددی؛ بالاتر → رقم فارسی."""
+    if 1 <= position <= len(_NUMBER_BADGES):
+        return _NUMBER_BADGES[position - 1]
+    return to_persian_digits(position)
+
+
+def render_application(app: Application, *, show_status: bool = False, phone: str | None = None) -> str:
+    """کارت کامل یک درخواست؛ برای اعلان ادمین‌ها و نمای جزئیات پنل."""
+    status = f"   {STATUS_ICONS[app.status]} <b>{STATUS_TITLES[app.status]}</b>" if show_status else ""
+    identity = [
+        f"👤 <b>{_display_name(app)}</b>{status}",
+        f"💬 {_mention(app.username)}  ·  🆔 <code>{app.user_id}</code>",
+        f"📅 {_when(app)}",
+    ]
+    if phone:
+        identity.append(f"📱 <code>{html.escape(phone)}</code>")
+
+    profile = [
+        f"🎓 <b>مقطع:</b> {_answer(app, Field.DEGREE)}",
+        f"💼 <b>رشته:</b> {_answer(app, Field.FIELD)}",
+        f"🏫 <b>محل:</b> {_answer(app, Field.PLACE)}",
+        f"📍 <b>ساکن همدان:</b> {_answer(app, Field.RESIDENT)}",
+        f"🎯 <b>سطح:</b> {_answer(app, Field.EXPERIENCE)}",
+        f"🔗 <b>لینک‌ها:</b> {_answer(app, Field.LINKS)}",
+    ]
+    sections = [
+        [f"🟣 <b>درخواست عضویت #{app.id}</b>"],
+        identity,
+        profile,
+        ["🛠 <b>مهارت‌ها</b>", _answer(app, Field.SKILLS)],
+        ["💡 <b>زمینه‌ی همکاری</b>", _answer(app, Field.BENEFIT)],
+    ]
+    return f"\n{_RULE}\n".join("\n".join(section) for section in sections)
+
+
+# ---------- پنل مدیریت ----------
+PANEL_ALL = "همه"
+PANEL_EMPTY = "📭 موردی با این فیلتر یافت نشد."
+PANEL_NOT_FOUND = "درخواست یافت نشد."
+PANEL_PICK_STATUS = "🟣 <b>وضعیت درخواست‌ها</b>؟"
+PANEL_PICK_PLACE = "🟣 <b>دانشگاه یا محل فعالیت</b>؟"
+PANEL_PICK_DEGREE = "🟣 <b>مقطع تحصیلی</b>؟"
+BTN_PANEL_RESET = "♻️ پاک‌کردن فیلترها"
+BTN_PANEL_REFRESH = "🔄 بروزرسانی"
+BTN_PANEL_BACK = "🔙 بازگشت"
+BTN_PANEL_BACK_TO_LIST = "🔙 بازگشت به فهرست"
+BTN_PANEL_PREV = "▶️ قبلی"
+BTN_PANEL_NEXT = "بعدی ◀️"
+BTN_PANEL_MESSAGE_USER = "💬 ارسال پیام به کاربر"
+
+
+def render_panel_item(position: int, app: Application) -> str:
+    return "\n".join([
+        f"{number_badge(position)} <b>{_display_name(app)}</b>  {STATUS_ICONS[app.status]}",
+        f"🎓 {_answer(app, Field.DEGREE)}  ·  🏫 {_answer(app, Field.PLACE)}",
+        f"📅 {_when(app)}  ·  💬 {_mention(app.username)}",
+    ])
+
+
+def render_panel(
+    *,
+    counts: dict[Status, int],
+    active_filters: Sequence[str],
+    total: int,
+    page: int,
+    pages: int,
+    applications: Sequence[Application],
+) -> str:
+    def stat(status: Status) -> str:
+        title = STATUS_TITLES[status]
+        return f"{STATUS_ICONS[status]} {title}: <b>{to_persian_digits(counts.get(status, 0))}</b>"
+
+    filters = "  ·  ".join(active_filters) if active_filters else "بدون فیلتر"
+    header = "\n".join([
+        "🟣 <b>پنل مدیریت HTN</b>",
+        _RULE,
+        "   ".join(stat(status) for status in STATUS_ICONS),
+        f"🔎 <b>فیلتر:</b> {html.escape(filters)}",
+        f"📄 {to_persian_digits(total)} مورد  ·  صفحه {to_persian_digits(page + 1)} از {to_persian_digits(pages)}",
+        _RULE,
+    ])
+    if not applications:
+        return f"{header}\n{PANEL_EMPTY}"
+    items = [render_panel_item(position, app) for position, app in enumerate(applications, start=1)]
+    return f"{header}\n" + f"\n{_RULE}\n".join(items)
+
+
+def render_detail(app: Application, phone: str | None = None) -> str:
+    return render_application(app, show_status=True, phone=phone)
+
+
+# ---------- پیشنهاد و انتقاد (کاربران) ----------
+FEEDBACK_KIND_LABELS = {
+    FeedbackKind.SUGGESTION: "💡 پیشنهاد",
+    FeedbackKind.CRITICISM: "📣 انتقاد",
+    FeedbackKind.PROBLEM: "🐞 گزارش مشکل",
+}
+FEEDBACK_INTRO = "💬 <b>پیشنهاد و انتقاد</b>\nنوع پیام را انتخاب کنید:"
+FEEDBACK_FINISH_FORM_FIRST = "ابتدا فرم عضویت را کامل کنید یا انصراف دهید."
+FEEDBACK_THANKS = "🙏 <b>سپاسگزاریم!</b> پیام شما برای مدیران ارسال شد."
+
+
+def feedback_limit_reached(limit: int) -> str:
+    return (
+        f"⚠️ در ۲۴ ساعت گذشته به سقف مجاز ({to_persian_digits(limit)} پیام) رسیده‌اید. "
+        "لطفاً بعداً تلاش کنید."
+    )
+
+
+def ask_feedback_text(kind: FeedbackKind, limit: int) -> str:
+    return (
+        f"✍️ <b>{FEEDBACK_KIND_LABELS[kind]}</b>\n"
+        f"پیام خود را بنویسید:\n<i>حداکثر {to_persian_digits(limit)} کاراکتر</i>"
+    )
+
+
+def feedback_too_short(minimum: int) -> str:
+    return f"⚠️ پیام کوتاه است؛ حداقل {to_persian_digits(minimum)} کاراکتر بنویسید."
+
+
+def feedback_reply_to_user(kind: FeedbackKind, original: str, reply: str) -> str:
+    snippet = html.escape(original if len(original) <= 150 else f"{original[:149]}…")
+    return (
+        f"💬 <b>پاسخ تیم مدیریت به {FEEDBACK_KIND_LABELS[kind]} شما</b>\n"
+        f"{_RULE}\n{html.escape(reply)}\n{_RULE}\n"
+        f"📝 پیام شما: {snippet}"
+    )
+
+
+# ---------- پیشنهاد و انتقاد (ادمین) ----------
+FB_STATUS_ICONS = {FeedbackStatus.NEW: "🟣", FeedbackStatus.DONE: "🟢"}
+FB_STATUS_TITLES = {FeedbackStatus.NEW: "جدید", FeedbackStatus.DONE: "بررسی‌شده"}
+BTN_FB_DONE = "✅ بررسی شد"
+BTN_FB_REPLY = "💬 پاسخ"
+BTN_FB_PANEL = "💬 پیشنهادها و انتقادها"
+BTN_APPLICATIONS_PANEL = "🗂 درخواست‌های عضویت"
+FB_EMPTY = "📭 موردی با این فیلتر یافت نشد."
+FB_NOT_FOUND = "پیام یافت نشد."
+FB_ALREADY_DONE = "این پیام پیش‌تر بررسی شده است."
+FB_MARKED_DONE_TOAST = "به‌عنوان «بررسی‌شده» علامت‌گذاری شد."
+FB_PICK_KIND = "🟣 <b>نوع پیام</b>؟"
+FB_PICK_STATUS = "🟣 <b>وضعیت پیام‌ها</b>؟"
+FB_REPLY_PROMPT = "✍️ پاسخ خود را بنویسید تا برای کاربر ارسال شود:"
+FB_REPLY_SENT = "✅ پاسخ ارسال شد."
+FB_REPLY_FAILED = "⚠️ ارسال پاسخ ممکن نشد (احتمالاً کاربر ربات را مسدود کرده است)."
+
+
+def _fb_author(fb: Feedback) -> list[str]:
+    if fb.anonymous:
+        return ["🕶 <b>ناشناس</b>"]
+    return [
+        f"👤 <b>{html.escape(fb.full_name or '-')}</b>",
+        f"💬 {_mention(fb.username)}  ·  🆔 <code>{fb.user_id}</code>",
+    ]
+
+
+def render_feedback(fb: Feedback) -> str:
+    """کارت کامل یک پیام؛ برای اعلان ادمین‌ها و نمای جزئیات پنل."""
+    status = f"{FB_STATUS_ICONS[fb.status]} <b>{FB_STATUS_TITLES[fb.status]}</b>"
+    sections = [
+        [f"{FB_STATUS_ICONS[fb.status]} <b>{FEEDBACK_KIND_LABELS[fb.kind]} #{fb.id}</b>"],
+        [*_fb_author(fb), f"📅 {format_datetime(fb.created_at)}", f"📌 {status}"],
+        [html.escape(fb.body)],
+    ]
+    return f"\n{_RULE}\n".join("\n".join(section) for section in sections)
+
+
+def render_feedback_item(position: int, fb: Feedback) -> str:
+    flat = " ".join(fb.body.split())
+    snippet = html.escape(flat if len(flat) <= 120 else f"{flat[:119]}…")
+    author = (
+        "🕶 ناشناس" if fb.anonymous
+        else f"👤 {html.escape(fb.full_name or '-')}  ·  💬 {_mention(fb.username)}  ·  🆔 <code>{fb.user_id}</code>"
+    )
+    return "\n".join([
+        f"{number_badge(position)} <b>{FEEDBACK_KIND_LABELS[fb.kind]}</b>  {FB_STATUS_ICONS[fb.status]}",
+        snippet,
+        author,
+        f"📅 {format_datetime(fb.created_at)}",
+    ])
+
+
+def render_feedback_panel(
+    *,
+    counts: dict[FeedbackStatus, int],
+    active_filters: Sequence[str],
+    total: int,
+    page: int,
+    pages: int,
+    items: Sequence[Feedback],
+) -> str:
+    def stat(status: FeedbackStatus) -> str:
+        count = to_persian_digits(counts.get(status, 0))
+        return f"{FB_STATUS_ICONS[status]} {FB_STATUS_TITLES[status]}: <b>{count}</b>"
+
+    filters = "  ·  ".join(active_filters) if active_filters else "بدون فیلتر"
+    header = "\n".join([
+        "🟣 <b>پیشنهادها و انتقادها</b>",
+        _RULE,
+        "   ".join(stat(status) for status in FB_STATUS_ICONS),
+        f"🔎 <b>فیلتر:</b> {html.escape(filters)}",
+        f"📄 {to_persian_digits(total)} مورد  ·  صفحه {to_persian_digits(page + 1)} از {to_persian_digits(pages)}",
+        _RULE,
+    ])
+    if not items:
+        return f"{header}\n{FB_EMPTY}"
+    cards = [render_feedback_item(position, fb) for position, fb in enumerate(items, start=1)]
+    return f"{header}\n" + f"\n{_RULE}\n".join(cards)

@@ -1,0 +1,60 @@
+"""مدل‌های دامنه."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+
+class Status(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class Field:
+    """کلید پاسخ‌های پرسشنامه (به همین ترتیب از کاربر پرسیده می‌شوند)."""
+
+    NAME = "name"
+    DEGREE = "degree"
+    FIELD = "field"
+    PLACE = "place"
+    RESIDENT = "resident"
+    SKILLS = "skills"
+    EXPERIENCE = "experience"
+    LINKS = "links"
+    BENEFIT = "benefit"
+
+
+@dataclass(frozen=True)
+class Application:
+    id: int
+    user_id: int
+    username: str | None
+    full_name: str
+    answers: dict[str, str]
+    status: Status
+    created_at: int = 0  # زمان ثبت (Unix timestamp، UTC)
+
+
+class FeedbackKind(str, Enum):
+    SUGGESTION = "suggestion"
+    CRITICISM = "criticism"
+    PROBLEM = "problem"
+
+
+class FeedbackStatus(str, Enum):
+    NEW = "new"
+    DONE = "done"
+
+
+@dataclass(frozen=True)
+class Feedback:
+    id: int
+    user_id: int
+    username: str | None
+    full_name: str
+    kind: FeedbackKind
+    body: str
+    anonymous: bool
+    status: FeedbackStatus
+    created_at: int

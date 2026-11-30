@@ -1,0 +1,24 @@
+from aiogram.fsm.state import State, StatesGroup
+
+
+class Form(StatesGroup):
+    name = State()
+    degree = State()
+    field = State()
+    place = State()
+    custom_place = State()
+    resident = State()
+    skills = State()
+    experience = State()
+    links = State()
+    benefit = State()
+    confirm = State()
+
+
+class FeedbackForm(StatesGroup):
+    kind = State()
+    text = State()
+
+
+class AdminReply(StatesGroup):
+    text = State()

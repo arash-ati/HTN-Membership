@@ -1,0 +1,26 @@
+"""شبکه‌ی ایمنی: هر پیام یا دکمه‌ی بی‌صاحب، کاربر را به منوی اصلی برمی‌گرداند."""
+from aiogram import F, Router
+from aiogram.enums import ChatType
+from aiogram.filters import StateFilter
+from aiogram.types import CallbackQuery, Message
+
+from .. import texts
+from ..config import Settings
+from ..database import Database
+from ..menu import main_menu
+
+router = Router(name="fallback")
+router.message.filter(F.chat.type == ChatType.PRIVATE)
+
+
+@router.message(StateFilter(None))
+async def on_unknown_message(message: Message, db: Database, settings: Settings) -> None:
+    """بعد از پایان هر فرآیند، هر پیامی منو را نشان می‌دهد؛ دیگر لازم نیست /start زده شود."""
+    if message.from_user:
+        await message.answer(texts.MENU_HINT, reply_markup=await main_menu(db, settings, message.from_user.id))
+
+
+@router.callback_query()
+async def on_stale_button(callback: CallbackQuery) -> None:
+    """دکمه‌ی پیام‌های قدیمی که دیگر معنایی ندارند."""
+    await callback.answer(texts.STALE_BUTTON)
