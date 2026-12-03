@@ -12,6 +12,14 @@ NAV_CANCEL = "nav_cancel"
 CONFIRM_SUBMIT = "confirm_submit"
 RESTART_FORM = "restart_form"
 FEEDBACK_START = "feedback_start"
+MENU_PROFILE = "menu_profile"
+MENU_STATS = "menu_stats"
+MENU_BROADCAST = "menu_broadcast"
+MENU_EXPORT = "menu_export"
+EDIT_SKILLS = "edit_skills"
+EDIT_LINKS = "edit_links"
+CLEAR_LINKS = "clear_links"
+BC_CONFIRM = "bc_confirm"
 
 CHOICE_FB_KIND = "fbkind"
 
@@ -36,6 +44,10 @@ VIEW_PICK_STATUS = "pick_status"
 VIEW_PICK_PLACE = "pick_place"
 VIEW_PICK_DEGREE = "pick_degree"
 VIEW_PICK_KIND = "pick_kind"
+VIEW_PICK_LEVEL = "pick_level"
+VIEW_PICK_RESIDENT = "pick_resident"
+VIEW_EXPORT = "export"
+VIEW_COMPOSE = "compose"
 VIEW_NOOP = "noop"
 
 
@@ -46,6 +58,7 @@ class PanelCb(CallbackData, prefix="panel"):
     status: int = -1
     place: int = -1
     degree: int = -1
+    resident: int = -1
     page: int = 0
     arg: int = 0  # در نمای جزئیات: شناسه‌ی درخواست
 
@@ -67,3 +80,34 @@ class FbPanelCb(CallbackData, prefix="fbpanel"):
     status: int = -1
     page: int = 0
     arg: int = 0
+
+
+class BcCb(CallbackData, prefix="bc"):
+    """مخاطبان پیام همگانی؛ -1 یعنی «همه»."""
+
+    view: str = VIEW_LIST
+    place: int = -1
+    degree: int = -1
+    level: int = -1
+    resident: int = -1
+
+
+STATS_WEEKLY = 0
+STATS_MONTHLY = 1
+
+
+class StatsCb(CallbackData, prefix="stats"):
+    status: int = -1  # -1 یعنی همه‌ی وضعیت‌ها
+    period: int = STATS_WEEKLY
+
+
+EXPORT_XLSX = "xlsx"
+EXPORT_CSV = "csv"
+
+
+class ExportCb(CallbackData, prefix="export"):
+    fmt: str
+    status: int = -1
+    place: int = -1
+    degree: int = -1
+    resident: int = -1

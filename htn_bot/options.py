@@ -38,6 +38,9 @@ RESIDENCY = (
     "خیر، شهر دیگری هستم",
 )
 
+# برچسب کوتاه برای دکمه‌ی فیلتر (هم‌ترتیب با RESIDENCY)
+RESIDENCY_CHIPS = ("ساکن همدان", "خوابگاهی", "شهر دیگر")
+
 EXPERIENCE_LEVELS = (
     "دانشجو",
     "علاقه‌مند",
@@ -45,6 +48,11 @@ EXPERIENCE_LEVELS = (
     "میدلور (Mid-level)",
     "سنیور (Senior)",
 )
+
+# برچسب کوتاه برای دکمه‌ی فیلتر (هم‌ترتیب با EXPERIENCE_LEVELS)
+LEVEL_CHIPS = ("دانشجو", "علاقه‌مند", "جونیور", "میدلور", "سنیور")
+
+assert len(RESIDENCY) == len(RESIDENCY_CHIPS) and len(EXPERIENCE_LEVELS) == len(LEVEL_CHIPS)
 
 # حداکثر طول پاسخ‌های متنی (برای جلوگیری از پیام‌های بیش‌ازحد بلند به ادمین)
 MAX_LENGTH = {

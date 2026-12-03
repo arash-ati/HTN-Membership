@@ -6,15 +6,15 @@ sqlite3 همزمان (blocking) است؛ برای اینکه event loop ربات
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from collections.abc import Sequence
 from typing import Any
 
-from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Status
+from .models import AppFilter, Application, Feedback, FeedbackKind, FeedbackStatus, Status
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS applications(
@@ -124,35 +124,47 @@ class Database:
         return _to_application(row) if row else None
 
     async def search_applications(
-        self,
-        *,
-        status: Status | None = None,
-        place: str | None = None,
-        place_not_in: Sequence[str] = (),
-        degree: str | None = None,
-        limit: int,
-        offset: int = 0,
+        self, flt: AppFilter, *, limit: int, offset: int = 0,
     ) -> tuple[list[Application], int]:
         """جدیدترین‌ها اول. خروجی: (درخواست‌های این صفحه، تعداد کل نتایج فیلتر)."""
-        clauses: list[str] = []
-        params: list[Any] = []
-        if status is not None:
-            clauses.append("status = ?")
-            params.append(status.value)
-        if place is not None:
-            clauses.append("json_extract(answers, '$.place') = ?")
-            params.append(place)
-        if place_not_in:
-            marks = ", ".join("?" * len(place_not_in))
-            clauses.append(f"COALESCE(json_extract(answers, '$.place'), '') NOT IN ({marks})")
-            params.extend(place_not_in)
-        if degree is not None:
-            clauses.append("json_extract(answers, '$.degree') = ?")
-            params.append(degree)
-
-        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        where, params = _filter_sql(flt)
         rows, total = await asyncio.to_thread(self._search_sync, "applications", where, params, limit, offset)
         return [_to_application(row) for row in rows], total
+
+    async def list_applications(self, flt: AppFilter = AppFilter()) -> list[Application]:
+        """همه‌ی نتایج فیلتر (بدون صفحه‌بندی)؛ برای خروجی و آمار. جدیدترین‌ها اول."""
+        where, params = _filter_sql(flt)
+        rows = await asyncio.to_thread(
+            self._fetch_all_sync,
+            f"SELECT * FROM applications{where} ORDER BY created_at DESC, id DESC",
+            tuple(params),
+        )
+        return [_to_application(row) for row in rows]
+
+    async def member_user_ids(self, flt: AppFilter = AppFilter()) -> list[int]:
+        """آیدی اعضای تأییدشده‌ی منطبق با فیلتر (بدون تکرار)؛ مخاطبان پیام همگانی."""
+        where, params = _filter_sql(dataclasses.replace(flt, status=Status.APPROVED))
+        rows = await asyncio.to_thread(
+            self._fetch_all_sync,
+            f"SELECT DISTINCT user_id FROM applications{where} ORDER BY user_id",
+            tuple(params),
+        )
+        return [row["user_id"] for row in rows]
+
+    async def latest_approved(self, user_id: int) -> Application | None:
+        row = await self._fetch_one(
+            "SELECT * FROM applications WHERE user_id = ? AND status = ? ORDER BY id DESC LIMIT 1",
+            (user_id, Status.APPROVED.value),
+        )
+        return _to_application(row) if row else None
+
+    async def update_answer(self, app_id: int, key: str, value: str) -> bool:
+        """یک پاسخ پرسش‌نامه را به‌روز می‌کند (ویرایش پروفایل توسط عضو)."""
+        rowcount, _ = await self._execute(
+            "UPDATE applications SET answers = json_set(answers, ?, ?) WHERE id = ?",
+            (f"$.{key}", value, app_id),
+        )
+        return rowcount == 1
 
     async def count_by_status(self) -> dict[Status, int]:
         rows = await asyncio.to_thread(
@@ -254,9 +266,39 @@ class Database:
             (user_id, phone, int(time.time())),
         )
 
+    async def all_contacts(self) -> dict[int, str]:
+        rows = await asyncio.to_thread(self._fetch_all_sync, "SELECT user_id, phone FROM member_contacts", ())
+        return {row["user_id"]: row["phone"] for row in rows}
+
     async def get_contact(self, user_id: int) -> str | None:
         row = await self._fetch_one("SELECT phone FROM member_contacts WHERE user_id = ?", (user_id,))
         return row["phone"] if row else None
+
+
+def _filter_sql(flt: AppFilter) -> tuple[str, list[Any]]:
+    """WHERE بر اساس فیلتر؛ فقط رشته‌های ثابت در SQL می‌آیند و مقدارها همیشه با ? پارامتری‌اند."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if flt.status is not None:
+        clauses.append("status = ?")
+        params.append(flt.status.value)
+    if flt.place is not None:
+        clauses.append("json_extract(answers, '$.place') = ?")
+        params.append(flt.place)
+    if flt.place_not_in:
+        marks = ", ".join("?" * len(flt.place_not_in))
+        clauses.append(f"COALESCE(json_extract(answers, '$.place'), '') NOT IN ({marks})")
+        params.extend(flt.place_not_in)
+    if flt.degree is not None:
+        clauses.append("json_extract(answers, '$.degree') = ?")
+        params.append(flt.degree)
+    if flt.experience is not None:
+        clauses.append("json_extract(answers, '$.experience') = ?")
+        params.append(flt.experience)
+    if flt.resident is not None:
+        clauses.append("json_extract(answers, '$.resident') = ?")
+        params.append(flt.resident)
+    return (f" WHERE {' AND '.join(clauses)}" if clauses else ""), params
 
 
 def _to_feedback(row: sqlite3.Row) -> Feedback:

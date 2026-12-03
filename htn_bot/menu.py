@@ -14,5 +14,7 @@ async def main_menu(db: Database, settings: Settings, user_id: int) -> InlineKey
     return keyboards.main_menu_keyboard(
         can_register=latest is None or latest.status is Status.REJECTED,
         has_application=latest is not None,
-        is_admin=user_id in settings.admin_ids,
+        is_member=latest is not None and latest.status is Status.APPROVED,
+        is_staff=settings.is_staff(user_id),
+        is_admin=settings.is_admin(user_id),
     )

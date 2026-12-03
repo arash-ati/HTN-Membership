@@ -227,7 +227,7 @@ def render_application(app: Application, *, show_status: bool = False, phone: st
         f"🎓 <b>مقطع:</b> {_answer(app, Field.DEGREE)}",
         f"💼 <b>رشته:</b> {_answer(app, Field.FIELD)}",
         f"🏫 <b>محل:</b> {_answer(app, Field.PLACE)}",
-        f"📍 <b>ساکن همدان:</b> {_answer(app, Field.RESIDENT)}",
+        f"📍 <b>سکونت:</b> {_answer(app, Field.RESIDENT)}",
         f"🎯 <b>سطح:</b> {_answer(app, Field.EXPERIENCE)}",
         f"🔗 <b>لینک‌ها:</b> {_answer(app, Field.LINKS)}",
     ]
@@ -248,6 +248,8 @@ PANEL_NOT_FOUND = "درخواست یافت نشد."
 PANEL_PICK_STATUS = "🟣 <b>وضعیت درخواست‌ها</b>؟"
 PANEL_PICK_PLACE = "🟣 <b>دانشگاه یا محل فعالیت</b>؟"
 PANEL_PICK_DEGREE = "🟣 <b>مقطع تحصیلی</b>؟"
+PANEL_PICK_LEVEL = "🟣 <b>سطح تجربه</b>؟"
+PANEL_PICK_RESIDENT = "🟣 <b>وضعیت سکونت</b>؟"
 BTN_PANEL_RESET = "♻️ پاک‌کردن فیلترها"
 BTN_PANEL_REFRESH = "🔄 بروزرسانی"
 BTN_PANEL_BACK = "🔙 بازگشت"
@@ -414,3 +416,140 @@ def render_feedback_panel(
         return f"{header}\n{FB_EMPTY}"
     cards = [render_feedback_item(position, fb) for position, fb in enumerate(items, start=1)]
     return f"{header}\n" + f"\n{_RULE}\n".join(cards)
+
+
+# ---------- نقش‌ها ----------
+NO_PERMISSION = "این بخش فقط برای ادمین‌هاست."
+BTN_STATS = "📊 آمار"
+BTN_BROADCAST = "📢 پیام همگانی"
+BTN_EXPORT = "📤 خروجی اعضا"
+BTN_PANEL_EXPORT = "📤 خروجی"
+BTN_PROFILE = "✏️ ویرایش پروفایل"
+
+
+# ---------- ویرایش پروفایل (عضو) ----------
+NOT_MEMBER = "این بخش ویژه‌ی اعضای تأییدشده است."
+BTN_EDIT_SKILLS = "🛠 ویرایش مهارت‌ها"
+BTN_EDIT_LINKS = "🔗 ویرایش لینک‌ها"
+BTN_CLEAR_LINKS = "🗑 حذف لینک‌ها"
+PROFILE_SAVED = "✅ ذخیره شد."
+LINKS_CLEARED = "✅ لینک‌ها حذف شد."
+
+
+def render_profile(app: Application) -> str:
+    return "\n".join([
+        "👤 <b>پروفایل شما در HTN</b>",
+        _RULE,
+        f"🛠 <b>مهارت‌ها</b>\n{_answer(app, Field.SKILLS)}",
+        _RULE,
+        f"🔗 <b>لینک‌ها</b>\n{_answer(app, Field.LINKS)}",
+    ])
+
+
+def ask_edit_skills(current: str) -> str:
+    return (
+        "🛠 <b>مهارت‌ها و ابزارهای جدید</b> را بنویسید:\n"
+        "<i>متن جدید جایگزین قبلی می‌شود. مثلاً: React، Python، Figma</i>\n\n"
+        f"فعلی: {html.escape(current or '-')}"
+    )
+
+
+def ask_edit_links(current: str) -> str:
+    return (
+        "🔗 لینک‌های جدید <b>(گیت‌هاب، لینکدین یا نمونه‌کار)</b> را بنویسید:\n"
+        "<i>متن جدید جایگزین قبلی می‌شود.</i>\n\n"
+        f"فعلی: {html.escape(current or '-')}"
+    )
+
+
+# ---------- آمار ----------
+_BAR_WIDTH = 8
+
+
+def _bar(value: int, peak: int) -> str:
+    filled = 0 if value <= 0 or peak <= 0 else max(1, round(value / peak * _BAR_WIDTH))
+    return "█" * filled + "░" * (_BAR_WIDTH - filled)
+
+
+def _percent(value: int, total: int) -> str:
+    return to_persian_digits(round(value * 100 / total)) if total else to_persian_digits(0)
+
+
+def render_stats(stats, *, scope: str, updated_at: int) -> str:
+    """stats: خروجی stats.compute؛ scope: عنوان فیلتر وضعیت (مثلاً «همه»)."""
+    lines = [
+        "📊 <b>آمار HTN</b>",
+        _RULE,
+        f"🔎 <b>وضعیت:</b> {html.escape(scope)}",
+        f"👥 <b>کل:</b> {to_persian_digits(stats.total)}   "
+        f"📅 ۷ روز اخیر: <b>{to_persian_digits(stats.last_7_days)}</b>   "
+        f"🗓 ۳۰ روز اخیر: <b>{to_persian_digits(stats.last_30_days)}</b>",
+    ]
+    if stats.total == 0:
+        lines += [_RULE, "📭 هنوز داده‌ای برای نمایش نیست."]
+    for dist in stats.distributions if stats.total else ():
+        peak = max((count for _, count in dist.rows), default=0)
+        lines.append(_RULE)
+        lines.append(f"<b>{dist.title}</b>")
+        for label, count in dist.rows:
+            lines.append(
+                f"{html.escape(label)}: {_bar(count, peak)} "
+                f"<b>{to_persian_digits(count)}</b> ({_percent(count, stats.total)}٪)"
+            )
+    peak = max((count for _, count in stats.trend), default=0)
+    lines += [_RULE, f"📈 <b>{stats.trend_title}</b>"]
+    for label, count in stats.trend:
+        lines.append(f"{label}: {_bar(count, peak)} <b>{to_persian_digits(count)}</b>")
+    lines += [_RULE, f"🕒 {format_datetime(updated_at)}"]
+    return "\n".join(lines)
+
+
+# ---------- خروجی ----------
+EXPORT_PICK = "📤 <b>خروجی اعضا</b>\nفرمت فایل را انتخاب کنید:"
+BTN_EXPORT_XLSX = "📊 Excel (xlsx)"
+BTN_EXPORT_CSV = "📄 CSV"
+EXPORT_EMPTY = "📭 موردی برای خروجی گرفتن وجود ندارد."
+
+
+def export_caption(count: int, filters: Sequence[str]) -> str:
+    scope = "  ·  ".join(filters) if filters else "همه‌ی درخواست‌ها"
+    return f"📤 {to_persian_digits(count)} ردیف  ·  {html.escape(scope)}"
+
+
+# ---------- پیام همگانی ----------
+BC_TITLE = "📢 <b>پیام همگانی</b>"
+BC_PICK_LEVEL = "🟣 <b>سطح تجربه‌ی مخاطبان</b>؟"
+BC_PICK_RESIDENT = "🟣 <b>سکونت مخاطبان</b>؟"
+BTN_BC_COMPOSE = "✍️ نوشتن پیام"
+BC_NO_RECIPIENTS = "با این فیلتر عضوی وجود ندارد."
+BC_SENDING = "⏳ در حال ارسال..."
+BC_ASK_CONTENT = (
+    "✍️ پیام را بفرستید.\n"
+    "<i>متن، عکس، فایل و ... پذیرفته می‌شود و عیناً برای مخاطبان ارسال می‌شود.</i>"
+)
+BTN_BC_CONFIRM = "✅ ارسال برای همه"
+
+
+def render_broadcast_audience(count: int, filters: Sequence[str]) -> str:
+    scope = "  ·  ".join(filters) if filters else "همه‌ی اعضا"
+    return "\n".join([
+        BC_TITLE,
+        _RULE,
+        "فقط <b>اعضای تأییدشده</b> پیام را دریافت می‌کنند.",
+        f"🔎 <b>مخاطبان:</b> {html.escape(scope)}",
+        f"👥 <b>تعداد:</b> {to_persian_digits(count)} نفر",
+    ])
+
+
+def broadcast_confirm(count: int) -> str:
+    return (
+        f"آیا پیام بالا برای <b>{to_persian_digits(count)} نفر</b> ارسال شود؟\n"
+        "<i>پس از تأیید، ارسال قابل بازگشت نیست.</i>"
+    )
+
+
+def broadcast_report(sent: int, failed: int) -> str:
+    lines = [f"✅ <b>ارسال شد:</b> {to_persian_digits(sent)} نفر"]
+    if failed:
+        lines.append(f"⚠️ ناموفق: {to_persian_digits(failed)} نفر (احتمالاً ربات را مسدود کرده‌اند)")
+    return "\n".join(lines)

@@ -1,7 +1,7 @@
 """ساخت کیبوردها."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from aiogram.filters.callback_data import CallbackData
@@ -14,7 +14,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import callbacks, texts
-from .callbacks import FbActionCb, FbPanelCb, PanelCb
+from .callbacks import BcCb, ExportCb, FbActionCb, FbPanelCb, PanelCb, StatsCb
 from .dates import to_persian_digits
 from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Status
 
@@ -85,22 +85,31 @@ def review_keyboard(app_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def main_menu_keyboard(*, can_register: bool, has_application: bool, is_admin: bool) -> InlineKeyboardMarkup:
-    """منوی اصلی؛ دکمه‌ها بر اساس وضعیت کاربر تغییر می‌کنند."""
+def main_menu_keyboard(*, can_register: bool, has_application: bool, is_member: bool = False,
+                       is_staff: bool = False, is_admin: bool = False) -> InlineKeyboardMarkup:
+    """منوی اصلی؛ دکمه‌ها بر اساس وضعیت و نقش کاربر تغییر می‌کنند."""
     rows: list[list[InlineKeyboardButton]] = []
     if can_register:
         rows.append([_button(texts.BTN_MENU_REGISTER, style=GREEN, callback_data=callbacks.MENU_REGISTER)])
     if has_application:
         rows.append([_button(texts.BTN_MENU_STATUS, callback_data=callbacks.MENU_STATUS)])
+    if is_member:
+        rows.append([_button(texts.BTN_PROFILE, callback_data=callbacks.MENU_PROFILE)])
     rows.append([
         _button(texts.BTN_FEEDBACK, callback_data=callbacks.FEEDBACK_START),
         _button(texts.BTN_SHOW_RULES, callback_data=callbacks.SHOW_RULES),
     ])
-    if is_admin:
+    if is_staff:
         rows.append([
             _button(texts.BTN_ADMIN_PANEL, callback_data=PanelCb().pack()),
             _button(texts.BTN_FB_PANEL, callback_data=FbPanelCb().pack()),
         ])
+        tools = [_button(texts.BTN_STATS, callback_data=callbacks.MENU_STATS)]
+        if is_admin:
+            tools.append(_button(texts.BTN_BROADCAST, callback_data=callbacks.MENU_BROADCAST))
+        rows.append(tools)
+        if is_admin:
+            rows.append([_button(texts.BTN_EXPORT, callback_data=callbacks.MENU_EXPORT)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -151,16 +160,24 @@ def panel_list_keyboard(
     state: PanelCb,
     applications: Sequence[Application],
     pages: int,
-    labels: tuple[str, str, str],
+    labels: tuple[str, str, str, str],
+    *,
+    can_export: bool = False,
 ) -> InlineKeyboardMarkup:
-    status_label, place_label, degree_label = labels
-    has_filter = state.status >= 0 or state.place >= 0 or state.degree >= 0
+    status_label, place_label, degree_label, resident_label = labels
+    has_filter = state.status >= 0 or state.place >= 0 or state.degree >= 0 or state.resident >= 0
 
-    rows: list[list[InlineKeyboardButton]] = [[
-        _filter_chip("📌", "وضعیت", status_label, state.status >= 0, state, callbacks.VIEW_PICK_STATUS),
-        _filter_chip("🏫", "محل", place_label, state.place >= 0, state, callbacks.VIEW_PICK_PLACE),
-        _filter_chip("🎓", "مقطع", degree_label, state.degree >= 0, state, callbacks.VIEW_PICK_DEGREE),
-    ]]
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            _filter_chip("📌", "وضعیت", status_label, state.status >= 0, state, callbacks.VIEW_PICK_STATUS),
+            _filter_chip("🏫", "محل", place_label, state.place >= 0, state, callbacks.VIEW_PICK_PLACE),
+        ],
+        [
+            _filter_chip("🎓", "مقطع", degree_label, state.degree >= 0, state, callbacks.VIEW_PICK_DEGREE),
+            _filter_chip("📍", "سکونت", resident_label, state.resident >= 0, state,
+                         callbacks.VIEW_PICK_RESIDENT),
+        ],
+    ]
     if applications:
         rows.append([
             _panel_button(texts.number_badge(position), state, view=callbacks.VIEW_DETAIL, arg=app.id)
@@ -182,6 +199,8 @@ def panel_list_keyboard(
     footer = [_panel_button(texts.BTN_PANEL_REFRESH, state)]
     if has_filter:
         footer.append(_button(texts.BTN_PANEL_RESET, callback_data=PanelCb().pack()))
+    if can_export:
+        footer.append(_panel_button(texts.BTN_PANEL_EXPORT, state, view=callbacks.VIEW_EXPORT))
     rows.append(footer)
     rows.append([_button(texts.BTN_FB_PANEL, callback_data=FbPanelCb().pack())])
     rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
@@ -189,15 +208,19 @@ def panel_list_keyboard(
 
 
 def panel_picker_keyboard(
-    state: CallbackData, field: str, choices: Sequence[str], selected: int, columns: int = 1
+    state: CallbackData, field: str, choices: Sequence[str], selected: int, columns: int = 1,
+    *, reset: Mapping[str, int | str] | None = None,
 ) -> InlineKeyboardMarkup:
-    """field یکی از status / place / degree است؛ انتخاب، فیلتر را عوض می‌کند و به لیست برمی‌گردد."""
+    """field نام یکی از فیلدهای state است؛ انتخاب، فیلتر را عوض می‌کند و به لیست برمی‌گردد.
+
+    reset: فیلدهایی که با هر انتخاب به مقدار پیش‌فرض برمی‌گردند (پیش‌فرض: نمای لیست و صفحه‌ی اول).
+    """
+    back_to_list = {"view": callbacks.VIEW_LIST, "page": 0} if reset is None else dict(reset)
 
     def pick(label: str, index: int) -> InlineKeyboardButton:
         chosen = index == selected
         return _panel_button(f"● {label}" if chosen else label, state,
-                             style=GREEN if chosen else None,
-                             view=callbacks.VIEW_LIST, page=0, **{field: index})
+                             style=GREEN if chosen else None, **{**back_to_list, field: index})
 
     rows = [[pick(f"🌐 {texts.PANEL_ALL}", -1)]]
     buttons = [pick(label, index) for index, label in enumerate(choices)]
@@ -212,9 +235,10 @@ def _user_link(application: Application) -> str:
     return f"tg://user?id={application.user_id}"
 
 
-def panel_detail_keyboard(state: PanelCb, application: Application) -> InlineKeyboardMarkup:
+def panel_detail_keyboard(state: PanelCb, application: Application, *,
+                          can_review: bool = True) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    if application.status is Status.PENDING:
+    if can_review and application.status is Status.PENDING:
         rows.append([
             _button(texts.BTN_APPROVE, style=GREEN,
                     callback_data=callbacks.ReviewCb(action=callbacks.APPROVE, app_id=application.id).pack()),
@@ -246,11 +270,11 @@ def feedback_notification_keyboard(feedback: Feedback) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[_feedback_actions(feedback)])
 
 
-def feedback_detail_keyboard(state: FbPanelCb, feedback: Feedback) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        _feedback_actions(feedback),
-        [_panel_button(texts.BTN_PANEL_BACK_TO_LIST, state, view=callbacks.VIEW_LIST)],
-    ])
+def feedback_detail_keyboard(state: FbPanelCb, feedback: Feedback, *,
+                             can_act: bool = True) -> InlineKeyboardMarkup:
+    rows = [_feedback_actions(feedback)] if can_act else []
+    rows.append([_panel_button(texts.BTN_PANEL_BACK_TO_LIST, state, view=callbacks.VIEW_LIST)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def feedback_list_keyboard(
@@ -285,3 +309,92 @@ def feedback_list_keyboard(
     rows.append([_button(texts.BTN_APPLICATIONS_PANEL, callback_data=PanelCb().pack())])
     rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ---------- ویرایش پروفایل ----------
+def profile_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_button(texts.BTN_EDIT_SKILLS, callback_data=callbacks.EDIT_SKILLS)],
+        [_button(texts.BTN_EDIT_LINKS, callback_data=callbacks.EDIT_LINKS)],
+        [_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)],
+    ])
+
+
+def profile_edit_keyboard(*, can_clear: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if can_clear:
+        rows.append([_button(texts.BTN_CLEAR_LINKS, callback_data=callbacks.CLEAR_LINKS)])
+    rows.append(_nav_row(can_go_back=False))
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ---------- آمار ----------
+_STATS_STATUS_LABELS = ("🌐 همه", "🟣 در انتظار", "🟢 تأییدشده", "🔴 ردشده")
+_STATS_PERIOD_LABELS = ("📅 هفتگی", "🗓 ماهانه")
+
+
+def stats_keyboard(state: StatsCb) -> InlineKeyboardMarkup:
+    def chip(label: str, selected: bool, **changes: int) -> InlineKeyboardButton:
+        return _panel_button(label, state, style=GREEN if selected else None, **changes)
+
+    status_row = [
+        chip(label, state.status == index - 1, status=index - 1)
+        for index, label in enumerate(_STATS_STATUS_LABELS)
+    ]
+    period_row = [
+        chip(label, state.period == index, period=index) for index, label in enumerate(_STATS_PERIOD_LABELS)
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        status_row[:2], status_row[2:], period_row,
+        [_panel_button(texts.BTN_PANEL_REFRESH, state)],
+        [_button(texts.BTN_ADMIN_PANEL, callback_data=PanelCb().pack()),
+         _button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)],
+    ])
+
+
+# ---------- خروجی ----------
+def export_format_keyboard(state: PanelCb | None = None) -> InlineKeyboardMarkup:
+    """فرمت خروجی؛ فیلترهای پنل (اگر باشد) داخل خودِ دکمه‌ها نگه داشته می‌شود."""
+    filters = {} if state is None else {
+        "status": state.status, "place": state.place, "degree": state.degree, "resident": state.resident,
+    }
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            _button(texts.BTN_EXPORT_XLSX, style=GREEN,
+                    callback_data=ExportCb(fmt=callbacks.EXPORT_XLSX, **filters).pack()),
+            _button(texts.BTN_EXPORT_CSV,
+                    callback_data=ExportCb(fmt=callbacks.EXPORT_CSV, **filters).pack()),
+        ],
+        [_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)],
+    ])
+
+
+# ---------- پیام همگانی ----------
+def broadcast_audience_keyboard(state: BcCb, labels: tuple[str, str, str, str], *,
+                                can_compose: bool) -> InlineKeyboardMarkup:
+    place_label, degree_label, level_label, resident_label = labels
+    has_filter = state.place >= 0 or state.degree >= 0 or state.level >= 0 or state.resident >= 0
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            _filter_chip("🏫", "محل", place_label, state.place >= 0, state, callbacks.VIEW_PICK_PLACE),
+            _filter_chip("🎓", "مقطع", degree_label, state.degree >= 0, state, callbacks.VIEW_PICK_DEGREE),
+        ],
+        [
+            _filter_chip("🎯", "سطح", level_label, state.level >= 0, state, callbacks.VIEW_PICK_LEVEL),
+            _filter_chip("📍", "سکونت", resident_label, state.resident >= 0, state,
+                         callbacks.VIEW_PICK_RESIDENT),
+        ],
+    ]
+    if can_compose:
+        rows.append([_panel_button(texts.BTN_BC_COMPOSE, state, style=GREEN, view=callbacks.VIEW_COMPOSE)])
+    if has_filter:
+        rows.append([_button(texts.BTN_PANEL_RESET, callback_data=BcCb().pack())])
+    rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def broadcast_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_button(texts.BTN_BC_CONFIRM, style=GREEN, callback_data=callbacks.BC_CONFIRM)],
+        _nav_row(can_go_back=False),
+    ])

@@ -35,6 +35,15 @@ class Settings:
     db_path: str
     invite_expire_days: int
     proxy_url: str | None
+    viewer_ids: frozenset[int] = frozenset()  # فقط مشاهده (بدون تأیید/رد، پاسخ، پیام همگانی و خروجی)
+
+    def is_admin(self, user_id: int) -> bool:
+        """دسترسی کامل: تأیید/رد، پاسخ به پیشنهادها، پیام همگانی و خروجی."""
+        return user_id in self.admin_ids
+
+    def is_staff(self, user_id: int) -> bool:
+        """ادمین یا ناظر؛ هر دو پنل و آمار را می‌بینند."""
+        return user_id in self.admin_ids or user_id in self.viewer_ids
 
     @property
     def invite_expire_seconds(self) -> int:
@@ -50,6 +59,11 @@ class Settings:
         )
         if not admin_ids:
             raise ConfigError("حداقل یک آیدی در ADMIN_IDS لازم است.")
+        viewer_ids = frozenset(
+            _as_int("VIEWER_IDS", part.strip())
+            for part in os.getenv("VIEWER_IDS", "").split(",")
+            if part.strip()
+        ) - admin_ids
         return cls(
             bot_token=_required("BOT_TOKEN"),
             group_id=_as_int("GROUP_ID", _required("GROUP_ID")),
@@ -57,4 +71,5 @@ class Settings:
             db_path=os.getenv("DB_PATH", "applications.db"),
             invite_expire_days=_as_int("INVITE_EXPIRE_DAYS", os.getenv("INVITE_EXPIRE_DAYS", "7")),
             proxy_url=os.getenv("PROXY_URL", "").strip() or None,
+            viewer_ids=viewer_ids,
         )

@@ -22,3 +22,13 @@ class FeedbackForm(StatesGroup):
 
 class AdminReply(StatesGroup):
     text = State()
+
+
+class ProfileEdit(StatesGroup):
+    skills = State()
+    links = State()
+
+
+class Broadcast(StatesGroup):
+    content = State()
+    confirm = State()

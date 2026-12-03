@@ -11,14 +11,15 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from .. import callbacks, keyboards, options, texts
 from ..callbacks import FbPanelCb
+from ..config import Settings
 from ..database import Database
 from ..models import FeedbackKind, FeedbackStatus
-from .filters import IsAdmin
+from .filters import IsStaff
 
 router = Router(name="feedback_panel")
 # محتوای پیام‌ها فقط در چت خصوصی با ادمین نمایش داده می‌شود
-router.message.filter(F.chat.type == ChatType.PRIVATE, IsAdmin())
-router.callback_query.filter(IsAdmin())
+router.message.filter(F.chat.type == ChatType.PRIVATE, IsStaff())
+router.callback_query.filter(IsStaff())
 
 KIND_FILTERS = tuple(FeedbackKind)
 STATUS_FILTERS = tuple(FeedbackStatus)
@@ -70,11 +71,12 @@ def _picker_screen(state: FbPanelCb) -> Screen:
         state, "status", STATUS_PICKER_LABELS, state.status, columns=1)
 
 
-async def _detail_screen(db: Database, state: FbPanelCb) -> Screen | None:
+async def _detail_screen(db: Database, state: FbPanelCb, *, is_admin: bool) -> Screen | None:
     feedback = await db.get_feedback(state.arg)
     if feedback is None:
         return None
-    return texts.render_feedback(feedback), keyboards.feedback_detail_keyboard(state, feedback)
+    return texts.render_feedback(feedback), keyboards.feedback_detail_keyboard(
+        state, feedback, can_act=is_admin)
 
 
 @router.message(Command("feedbacks"))
@@ -84,14 +86,15 @@ async def on_feedbacks(message: Message, db: Database) -> None:
 
 
 @router.callback_query(FbPanelCb.filter())
-async def on_navigation(callback: CallbackQuery, callback_data: FbPanelCb, db: Database) -> None:
+async def on_navigation(callback: CallbackQuery, callback_data: FbPanelCb,
+                        db: Database, settings: Settings) -> None:
     message = callback.message
     if not isinstance(message, Message) or callback_data.view == callbacks.VIEW_NOOP:
         await callback.answer()
         return
 
     if callback_data.view == callbacks.VIEW_DETAIL:
-        screen = await _detail_screen(db, callback_data)
+        screen = await _detail_screen(db, callback_data, is_admin=settings.is_admin(callback.from_user.id))
         if screen is None:
             await callback.answer(texts.FB_NOT_FOUND, show_alert=True)
             return

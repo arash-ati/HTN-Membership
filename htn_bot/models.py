@@ -36,6 +36,18 @@ class Application:
     created_at: int = 0  # زمان ثبت (Unix timestamp، UTC)
 
 
+@dataclass(frozen=True)
+class AppFilter:
+    """فیلتر درخواست‌ها (برای پنل، خروجی، آمار و پیام همگانی)؛ None یعنی «همه»."""
+
+    status: Status | None = None
+    place: str | None = None
+    place_not_in: tuple[str, ...] = ()  # برای «سایر محل‌ها»
+    degree: str | None = None
+    experience: str | None = None
+    resident: str | None = None
+
+
 class FeedbackKind(str, Enum):
     SUGGESTION = "suggestion"
     CRITICISM = "criticism"
