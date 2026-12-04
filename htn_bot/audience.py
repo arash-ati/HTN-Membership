@@ -33,3 +33,14 @@ def build_filter(*, status: int = -1, place: int = -1, degree: int = -1,
         experience=pick(options.EXPERIENCE_LEVELS, level),
         resident=pick(options.RESIDENCY, resident),
     )
+
+
+def broadcast_names(*, place: int = -1, degree: int = -1, level: int = -1, resident: int = -1) -> list[str]:
+    """نام فیلترهای فعالِ مخاطبان پیام همگانی (برای نمایش به ادمین)."""
+    parts = (
+        ("🏫", pick(options.PLACE_FILTERS, place)),
+        ("🎓", pick(options.DEGREES, degree)),
+        ("🎯", pick(options.LEVEL_CHIPS, level)),
+        ("📍", pick(options.RESIDENCY_CHIPS, resident)),
+    )
+    return [f"{icon} {label}" for icon, label in parts if label is not None]

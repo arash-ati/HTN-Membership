@@ -32,3 +32,5 @@ class ProfileEdit(StatesGroup):
 class Broadcast(StatesGroup):
     content = State()
     confirm = State()
+    when = State()
+    schedule_confirm = State()

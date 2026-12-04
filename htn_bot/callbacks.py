@@ -20,6 +20,10 @@ EDIT_SKILLS = "edit_skills"
 EDIT_LINKS = "edit_links"
 CLEAR_LINKS = "clear_links"
 BC_CONFIRM = "bc_confirm"
+BC_SCHEDULE = "bc_schedule"
+BC_TOMORROW_MORNING = "bc_t_09"
+BC_TOMORROW_EVENING = "bc_t_18"
+BC_SCHEDULE_OK = "bc_schedule_ok"
 
 CHOICE_FB_KIND = "fbkind"
 
@@ -111,3 +115,14 @@ class ExportCb(CallbackData, prefix="export"):
     place: int = -1
     degree: int = -1
     resident: int = -1
+
+
+BCS_LIST = "list"
+BCS_CANCEL = "cancel"
+
+
+class BcSchedCb(CallbackData, prefix="bcs"):
+    """فهرست پیام‌های همگانی زمان‌بندی‌شده و لغو آن‌ها."""
+
+    action: str = BCS_LIST
+    arg: int = 0  # شناسه‌ی پیام زمان‌بندی‌شده

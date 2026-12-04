@@ -36,6 +36,29 @@ class Application:
     created_at: int = 0  # زمان ثبت (Unix timestamp، UTC)
 
 
+class BroadcastStatus(str, Enum):
+    PENDING = "pending"        # منتظر زمان ارسال
+    SENDING = "sending"
+    SENT = "sent"
+    CANCELLED = "cancelled"
+    MISSED = "missed"          # ربات در زمان ارسال خاموش بود و دیر شد
+    FAILED = "failed"          # ارسال وسط کار قطع شد
+
+
+@dataclass(frozen=True)
+class ScheduledBroadcast:
+    id: int
+    created_by: int
+    source_chat_id: int
+    source_message_id: int
+    filters: dict[str, int]    # place / degree / level / resident (شماره‌ی گزینه؛ -1 یعنی همه)
+    send_at: int
+    status: BroadcastStatus
+    sent_count: int = 0
+    failed_count: int = 0
+    created_at: int = 0
+
+
 @dataclass(frozen=True)
 class AppFilter:
     """فیلتر درخواست‌ها (برای پنل، خروجی، آمار و پیام همگانی)؛ None یعنی «همه»."""

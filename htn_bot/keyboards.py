@@ -14,7 +14,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import callbacks, texts
-from .callbacks import BcCb, ExportCb, FbActionCb, FbPanelCb, PanelCb, StatsCb
+from .callbacks import BcCb, BcSchedCb, ExportCb, FbActionCb, FbPanelCb, PanelCb, StatsCb
 from .dates import to_persian_digits
 from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Status
 
@@ -371,7 +371,7 @@ def export_format_keyboard(state: PanelCb | None = None) -> InlineKeyboardMarkup
 
 # ---------- پیام همگانی ----------
 def broadcast_audience_keyboard(state: BcCb, labels: tuple[str, str, str, str], *,
-                                can_compose: bool) -> InlineKeyboardMarkup:
+                                can_compose: bool, scheduled_count: int = 0) -> InlineKeyboardMarkup:
     place_label, degree_label, level_label, resident_label = labels
     has_filter = state.place >= 0 or state.degree >= 0 or state.level >= 0 or state.resident >= 0
     rows: list[list[InlineKeyboardButton]] = [
@@ -389,6 +389,9 @@ def broadcast_audience_keyboard(state: BcCb, labels: tuple[str, str, str, str], 
         rows.append([_panel_button(texts.BTN_BC_COMPOSE, state, style=GREEN, view=callbacks.VIEW_COMPOSE)])
     if has_filter:
         rows.append([_button(texts.BTN_PANEL_RESET, callback_data=BcCb().pack())])
+    if scheduled_count > 0:
+        label = f"{texts.BTN_BC_SCHEDULED} ({to_persian_digits(scheduled_count)})"
+        rows.append([_button(label, callback_data=BcSchedCb().pack())])
     rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -396,5 +399,46 @@ def broadcast_audience_keyboard(state: BcCb, labels: tuple[str, str, str, str], 
 def broadcast_confirm_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [_button(texts.BTN_BC_CONFIRM, style=GREEN, callback_data=callbacks.BC_CONFIRM)],
+        [_button(texts.BTN_BC_SCHEDULE, callback_data=callbacks.BC_SCHEDULE)],
         _nav_row(can_go_back=False),
     ])
+
+
+def schedule_time_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_button(texts.BTN_BC_TOMORROW_MORNING, callback_data=callbacks.BC_TOMORROW_MORNING),
+         _button(texts.BTN_BC_TOMORROW_EVENING, callback_data=callbacks.BC_TOMORROW_EVENING)],
+        _nav_row(can_go_back=False),
+    ])
+
+
+def schedule_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_button(texts.BTN_BC_SCHEDULE_OK, style=GREEN, callback_data=callbacks.BC_SCHEDULE_OK)],
+        _nav_row(can_go_back=False),
+    ])
+
+
+def scheduled_list_keyboard(items: Sequence[Any]) -> InlineKeyboardMarkup:
+    """هر آیتم یک دکمه‌ی لغو دارد (items: ScheduledBroadcast)."""
+    rows = [
+        [_button(f"🗑 لغو {texts.number_badge(position)}", style=RED,
+                 callback_data=BcSchedCb(action=callbacks.BCS_CANCEL, arg=item.id).pack())]
+        for position, item in enumerate(items, start=1)
+    ]
+    rows.append([_button(texts.BTN_PANEL_BACK, callback_data=BcCb().pack())])
+    rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ---------- یادآوری درخواست‌های معطل ----------
+def reminder_keyboard(apps: Sequence[Application]) -> InlineKeyboardMarkup:
+    """شماره‌ی هر درخواست را باز می‌کند (حداکثر ۵ دکمه در هر ردیف)."""
+    badges = [
+        _button(texts.number_badge(position),
+                callback_data=PanelCb(view=callbacks.VIEW_DETAIL, status=0, arg=app.id).pack())
+        for position, app in enumerate(apps, start=1)
+    ]
+    rows = [badges[i:i + 5] for i in range(0, len(badges), 5)]
+    rows.append([_button(texts.BTN_REMINDER_ALL, style=GREEN, callback_data=PanelCb(status=0).pack())])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

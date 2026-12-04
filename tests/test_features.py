@@ -1,0 +1,434 @@
+"""تست قابلیت‌های مدیریتی (پنل، نقش‌ها، آمار، خروجی، پیام همگانی، یادآوری، ویرایش پروفایل).
+
+بدون اتصال به تلگرام اجرا می‌شود (Session ساختگی):  python -m unittest discover tests
+"""
+import asyncio
+import csv
+import datetime as dt
+import io
+import os
+import tempfile
+import unittest
+
+from aiogram import Bot
+from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.types import Message, MessageId
+
+from htn_bot import audience, broadcasting, callbacks, dates, export, keyboards, options, scheduler, stats, texts
+from htn_bot.app import build_dispatcher
+from htn_bot.config import Settings
+from htn_bot.database import Database
+from htn_bot.handlers import get_routers
+from htn_bot.models import BroadcastStatus, Status
+
+BU_ALI, PAYAM = "دانشگاه بوعلی سینا", "دانشگاه پیام نور"
+RES_LOCAL, RES_DORM, RES_OTHER = options.RESIDENCY
+JUNIOR, SENIOR = options.EXPERIENCE_LEVELS[2], options.EXPERIENCE_LEVELS[4]
+
+
+class FakeSession(BaseSession):
+    """به‌جای تلگرام، درخواست‌ها را ثبت می‌کند. کاربران موجود در blocked ربات را مسدود کرده‌اند."""
+
+    def __init__(self, blocked=()):
+        super().__init__()
+        self.calls = []
+        self.blocked = set(blocked)
+        self._counter = 1000
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, *args, **kwargs):
+        raise NotImplementedError
+
+    async def make_request(self, bot, method, timeout=None):
+        name = type(method).__name__
+        self.calls.append((name, method))
+        if name in ("CopyMessage", "SendMessage") and getattr(method, "chat_id", None) in self.blocked:
+            raise TelegramForbiddenError(method=method, message="blocked")
+        if name == "CopyMessage":
+            return MessageId(message_id=1)
+        if name in ("SendMessage", "EditMessageText", "SendDocument"):
+            self._counter += 1
+            return Message.model_validate({
+                "message_id": self._counter, "date": 0,
+                "chat": {"id": method.chat_id, "type": "private"},
+                "text": getattr(method, "text", None) or "x",
+            })
+        return True
+
+    def of(self, name):
+        return [m for n, m in self.calls if n == name]
+
+    def reset(self):
+        self.calls.clear()
+
+
+def _user(uid):
+    return {"id": uid, "is_bot": False, "first_name": f"U{uid}"}
+
+
+def _chat(uid):
+    return {"id": uid, "type": "private"}
+
+
+class BotTestCase(unittest.IsolatedAsyncioTestCase):
+    ADMIN, VIEWER, MEMBER, BLOCKED_MEMBER, REJECTED_USER, STRANGER = 1, 3, 11, 13, 14, 99
+
+    async def asyncSetUp(self):
+        broadcasting.SEND_DELAY_SECONDS = 0
+        self._dir = tempfile.TemporaryDirectory()
+        path = os.path.join(self._dir.name, "t.db")
+        self.db = Database(path)
+        await self.db.init()
+        self.settings = Settings(
+            bot_token="123456:ABC", group_id=-100, admin_ids=frozenset({1, 2}), db_path=path,
+            invite_expire_days=7, proxy_url=None, viewer_ids=frozenset({3}),
+        )
+        self.session = FakeSession(blocked={self.BLOCKED_MEMBER})
+        self.bot = Bot("123456:ABC", session=self.session)
+        for router in get_routers():  # روترها سراسری‌اند؛ برای ساخت Dispatcher تازه در هر تست جدا می‌شوند
+            router._parent_router = None
+        self.dp = build_dispatcher(self.settings, self.db)
+        self._seq = 0
+
+    async def asyncTearDown(self):
+        self._dir.cleanup()
+
+    # ---- داده‌ی نمونه
+    def answers(self, place, resident, experience, **extra):
+        return {"name": "n", "degree": "کارشناسی", "field": "cs", "place": place, "resident": resident,
+                "skills": "React", "experience": experience, "links": "ندارم", "benefit": "b", **extra}
+
+    async def add(self, uid, answers, status=Status.APPROVED, created_at=None):
+        app = await self.db.create_application(uid, f"u{uid}", f"U{uid}", answers)
+        if status is not Status.PENDING:
+            await self.db.transition(app.id, Status.PENDING, status)
+        if created_at is not None:
+            await self.db._execute("UPDATE applications SET created_at = ? WHERE id = ?", (created_at, app.id))
+        return app
+
+    async def seed_members(self):
+        await self.add(11, self.answers(BU_ALI, RES_LOCAL, JUNIOR))
+        await self.add(12, self.answers(BU_ALI, RES_DORM, SENIOR))
+        await self.add(13, self.answers(BU_ALI, RES_DORM, JUNIOR))  # ربات را مسدود کرده
+        await self.add(14, self.answers(PAYAM, RES_OTHER, JUNIOR), Status.REJECTED)
+
+    # ---- ارسال آپدیت به Dispatcher
+    def _next(self):
+        self._seq += 1
+        return self._seq
+
+    async def message(self, uid, **fields):
+        await self.dp.feed_raw_update(self.bot, {"update_id": self._next(), "message": {
+            "message_id": self._next(), "date": 0, "chat": _chat(uid), "from": _user(uid), **fields}})
+
+    async def click(self, uid, data):
+        await self.dp.feed_raw_update(self.bot, {"update_id": self._next(), "callback_query": {
+            "id": str(self._next()), "from": _user(uid), "chat_instance": "ci", "data": data,
+            "message": {"message_id": self._next(), "date": 0, "chat": _chat(uid),
+                        "from": {"id": 999, "is_bot": True, "first_name": "bot"}, "text": "old"}}})
+
+    def edited(self):
+        return [m.text for m in self.session.of("EditMessageText")]
+
+    def alerts(self):
+        return [m.text for m in self.session.of("AnswerCallbackQuery") if m.show_alert]
+
+
+class DatesTests(unittest.TestCase):
+    def test_jalali_roundtrip(self):
+        day = dt.date(1995, 1, 1)
+        while day < dt.date(2045, 1, 1):
+            jalali = dates.gregorian_to_jalali(day.year, day.month, day.day)
+            self.assertEqual(dates.jalali_to_gregorian(*jalali), (day.year, day.month, day.day))
+            day += dt.timedelta(days=1)
+
+    def test_parse_schedule_time(self):
+        now = int(dt.datetime(2026, 12, 3, 10, 0, tzinfo=dates.IRAN_TZ).timestamp())
+        fmt = dates.format_datetime
+        self.assertEqual(fmt(dates.parse_schedule_time("18:30", now)), "۱۴۰۵/۰۹/۱۲ - ۱۸:۳۰")
+        self.assertEqual(fmt(dates.parse_schedule_time("09:00", now)), "۱۴۰۵/۰۹/۱۳ - ۰۹:۰۰")  # امروز گذشته → فردا
+        self.assertEqual(fmt(dates.parse_schedule_time("۱۴۰۵-۰۹-۲۰ ۹:۰۵", now)), "۱۴۰۵/۰۹/۲۰ - ۰۹:۰۵")
+        for bad in ("", "abc", "25:00", "10:60", "1405/13/01 10:00", "1405/07/31 10:00", "1405/09/20"):
+            self.assertIsNone(dates.parse_schedule_time(bad, now), bad)
+        self.assertEqual(fmt(dates.tomorrow_at(9, now)), "۱۴۰۵/۰۹/۱۳ - ۰۹:۰۰")
+
+
+class AudienceAndExportTests(BotTestCase):
+    async def test_filters_and_audience(self):
+        await self.seed_members()
+        _, total = await self.db.search_applications(audience.build_filter(resident=1), limit=10)
+        self.assertEqual(total, 2)
+        self.assertEqual(await self.db.member_user_ids(audience.build_filter(place=1, level=2, resident=0)), [11])
+        self.assertEqual(await self.db.member_user_ids(), [11, 12, 13])  # فقط تأییدشده‌ها
+
+    async def test_stats(self):
+        await self.seed_members()
+        apps = await self.db.list_applications()
+        for period in (callbacks.STATS_WEEKLY, callbacks.STATS_MONTHLY):
+            data = stats.compute(apps, period=period)
+            self.assertEqual(data.total, 4)
+            self.assertEqual(sum(count for _, count in data.trend), 4)
+            self.assertLess(len(texts.render_stats(data, scope="همه", updated_at=0)), 4096)
+        self.assertIn("📭", texts.render_stats(stats.compute([], period=0), scope="همه", updated_at=0))
+
+    async def test_export_neutralizes_formulas(self):
+        await self.add(21, self.answers(BU_ALI, RES_LOCAL, JUNIOR, skills='=HYPERLINK("http://x")'))
+        await self.db.save_contact(21, "+989121234567")
+        rows = export.build_rows(await self.db.list_applications(), await self.db.all_contacts())
+        parsed = list(csv.reader(io.StringIO(export.to_csv(rows).decode("utf-8-sig"))))
+        self.assertTrue(any(cell.startswith("'=HYPERLINK") for row in parsed for cell in row))
+        self.assertIn('="+989121234567"', parsed[1])
+        from openpyxl import load_workbook
+        sheet = load_workbook(io.BytesIO(export.to_xlsx(rows))).active
+        values = [cell.value for row in sheet.iter_rows(min_row=2) for cell in row]
+        self.assertFalse(any(isinstance(v, str) and v.startswith("=") for v in values))
+        self.assertIn("+989121234567", values)
+
+    def test_callback_data_fits_telegram_limit(self):
+        def check(markup):
+            for row in markup.inline_keyboard:
+                for button in row:
+                    if button.callback_data:
+                        self.assertLessEqual(len(button.callback_data.encode()), 64, button.callback_data)
+
+        panel = callbacks.PanelCb(status=2, place=6, degree=6, resident=2, page=99, arg=100000)
+        check(keyboards.panel_list_keyboard(panel, [], 9, ("a", "b", "c", "d"), can_export=True))
+        check(keyboards.export_format_keyboard(panel))
+        bc = callbacks.BcCb(place=6, degree=6, level=4, resident=2)
+        check(keyboards.broadcast_audience_keyboard(bc, ("a", "b", "c", "d"), can_compose=True, scheduled_count=3))
+        check(keyboards.broadcast_confirm_keyboard())
+        check(keyboards.schedule_time_keyboard())
+        check(keyboards.stats_keyboard(callbacks.StatsCb(status=2, period=1)))
+
+
+class RolesAndPanelTests(BotTestCase):
+    async def test_permissions(self):
+        await self.seed_members()
+        await self.click(self.VIEWER, callbacks.MENU_BROADCAST)
+        await self.click(self.VIEWER, callbacks.ReviewCb(action="approve", app_id=1).pack())
+        await self.click(self.STRANGER, callbacks.PanelCb().pack())
+        await self.click(self.VIEWER, callbacks.ExportCb(fmt="csv").pack())
+        self.assertEqual(self.alerts(), [texts.NO_PERMISSION] * 4)
+        self.assertFalse(self.session.of("SendDocument"))
+
+    async def test_viewer_sees_panel_without_admin_actions(self):
+        await self.seed_members()
+        await self.click(self.VIEWER, callbacks.PanelCb().pack())
+        labels = [b.text for r in self.session.of("EditMessageText")[-1].reply_markup.inline_keyboard for b in r]
+        self.assertNotIn(texts.BTN_PANEL_EXPORT, labels)
+        self.session.reset()
+        await self.click(self.ADMIN, callbacks.PanelCb().pack())
+        labels = [b.text for r in self.session.of("EditMessageText")[-1].reply_markup.inline_keyboard for b in r]
+        self.assertIn(texts.BTN_PANEL_EXPORT, labels)
+        self.session.reset()
+        await self.click(self.ADMIN, callbacks.PanelCb(view="list", resident=1).pack())
+        self.assertIn("۲ مورد", self.edited()[-1])
+
+    async def test_stats_and_export_flow(self):
+        await self.seed_members()
+        await self.click(self.VIEWER, callbacks.MENU_STATS)
+        self.assertIn("آمار HTN", self.edited()[-1])
+        await self.click(self.ADMIN, callbacks.ExportCb(fmt="xlsx", resident=1).pack())
+        doc = self.session.of("SendDocument")[0]
+        self.assertTrue(doc.document.filename.endswith(".xlsx"))
+        self.assertIn("۲ ردیف", doc.caption)
+
+
+class ProfileEditTests(BotTestCase):
+    async def test_member_edits_profile(self):
+        await self.seed_members()
+        await self.click(self.REJECTED_USER, callbacks.MENU_PROFILE)
+        self.assertIn(texts.NOT_MEMBER, self.edited()[-1])
+
+        await self.click(self.MEMBER, callbacks.EDIT_SKILLS)
+        await self.message(self.MEMBER, text="Vue, Go")
+        self.assertEqual((await self.db.latest_approved(self.MEMBER)).answers["skills"], "Vue, Go")
+        await self.click(self.MEMBER, callbacks.EDIT_LINKS)
+        await self.message(self.MEMBER, text="https://github.com/x")
+        self.assertEqual((await self.db.latest_approved(self.MEMBER)).answers["links"], "https://github.com/x")
+        await self.click(self.MEMBER, callbacks.EDIT_LINKS)
+        await self.click(self.MEMBER, callbacks.CLEAR_LINKS)
+        self.assertEqual((await self.db.latest_approved(self.MEMBER)).answers["links"], texts.SKIPPED_ANSWER)
+
+        await self.click(self.MEMBER, callbacks.EDIT_SKILLS)
+        self.session.reset()
+        await self.message(self.MEMBER, text="x" * 500)  # بیش از حد مجاز: ذخیره نمی‌شود
+        self.assertIn("طولانی", self.session.of("SendMessage")[-1].text)
+        self.assertEqual((await self.db.latest_approved(self.MEMBER)).answers["skills"], "Vue, Go")
+
+    async def test_menu_button_only_for_members(self):
+        await self.seed_members()
+        for uid, expected in ((self.MEMBER, True), (self.REJECTED_USER, False)):
+            self.session.reset()
+            await self.message(uid, text="/start")
+            markup = self.session.of("SendMessage")[-1].reply_markup
+            self.assertEqual(texts.BTN_PROFILE in [b.text for r in markup.inline_keyboard for b in r], expected)
+
+
+class BroadcastTests(BotTestCase):
+    async def compose(self, **filters):
+        """ادمین مخاطبان را انتخاب می‌کند و پیام (یک عکس) را می‌فرستد؛ می‌ماند روی صفحه‌ی تأیید."""
+        await self.click(self.ADMIN, callbacks.MENU_BROADCAST)
+        await self.click(self.ADMIN, callbacks.BcCb(view="compose", **filters).pack())
+        await self.message(self.ADMIN, photo=[{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}],
+                           caption="اطلاعیه")
+
+    async def test_send_now_reports_failures_and_ignores_double_click(self):
+        await self.seed_members()
+        await self.click(self.ADMIN, callbacks.MENU_BROADCAST)
+        self.assertIn("۳ نفر", self.edited()[-1])
+        await self.click(self.ADMIN, callbacks.BcCb(view="pick_level", place=1, level=2).pack())
+        self.assertIn(texts.BC_PICK_LEVEL, self.edited()[-1])
+
+        self.session.reset()
+        await self.compose(place=1, level=2)  # بوعلی + جونیور → ۱۱ و ۱۳
+        self.assertIn("۲ نفر", self.session.of("SendMessage")[-1].text)
+        self.session.reset()
+        await self.click(self.ADMIN, callbacks.BC_CONFIRM)
+        self.assertEqual(sorted(m.chat_id for m in self.session.of("CopyMessage")), [11, 13])
+        self.assertTrue(any("۱ نفر" in t and "ناموفق" in t for t in self.edited()))
+        self.session.reset()
+        await self.click(self.ADMIN, callbacks.BC_CONFIRM)
+        self.assertFalse(self.session.of("CopyMessage"))
+
+    async def test_schedule_list_cancel_and_run(self):
+        await self.seed_members()
+        await self.compose(place=1, level=2)
+        await self.click(self.ADMIN, callbacks.BC_SCHEDULE)
+        self.assertIn(texts.BC_SCHEDULE_ASK, self.edited()[-1])
+
+        # ورودی نامعتبر / گذشته / خیلی دور
+        for bad, expected in (("سلام", texts.BC_TIME_INVALID), ("1390/01/01 10:00", texts.BC_TIME_TOO_SOON)):
+            self.session.reset()
+            await self.message(self.ADMIN, text=bad)
+            self.assertEqual(self.session.of("SendMessage")[-1].text, expected)
+
+        # انتخاب فردا ۹ صبح و تأیید
+        await self.click(self.ADMIN, callbacks.BC_TOMORROW_MORNING)
+        self.assertIn("ارسال در", self.edited()[-1])
+        await self.click(self.ADMIN, callbacks.BC_SCHEDULE_OK)
+        pending = await self.db.list_scheduled_broadcasts()
+        self.assertEqual(len(pending), 1)
+        job = pending[0]
+        self.assertEqual(job.created_by, self.ADMIN)
+        self.assertEqual(dates.format_datetime(job.send_at)[-5:], "۰۹:۰۰")
+        self.assertEqual((job.filters["place"], job.filters["level"]), (1, 2))
+
+        # فهرست و لغو
+        self.session.reset()
+        await self.click(self.ADMIN, callbacks.BcSchedCb().pack())
+        self.assertIn(f"#{dates.to_persian_digits(job.id)}", self.edited()[-1])
+        await self.click(self.ADMIN, callbacks.BcSchedCb(action="cancel", arg=job.id).pack())
+        self.assertEqual((await self.db.get_scheduled_broadcast(job.id)).status, BroadcastStatus.CANCELLED)
+        self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=job.send_at + 5), 0)
+
+        # یک پیام دیگر با زمان تایپ‌شده (تاریخ شمسی)
+        await self.compose(place=1, level=2)
+        await self.click(self.ADMIN, callbacks.BC_SCHEDULE)
+        future = dt.datetime.now(dates.IRAN_TZ) + dt.timedelta(days=10)
+        jy, jm, jd = dates.gregorian_to_jalali(future.year, future.month, future.day)
+        await self.message(self.ADMIN, text=f"{jy}/{jm:02d}/{jd:02d} 09:00")
+        await self.click(self.ADMIN, callbacks.BC_SCHEDULE_OK)
+        job = (await self.db.list_scheduled_broadcasts())[0]
+
+        # هنوز زمانش نرسیده؛ بعد از زمان مقرر ارسال می‌شود و گزارش به سازنده می‌رسد
+        self.session.reset()
+        self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=job.send_at - 60), 0)
+        self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=job.send_at + 5), 1)
+        self.assertEqual(sorted(m.chat_id for m in self.session.of("CopyMessage")), [11, 13])
+        done = await self.db.get_scheduled_broadcast(job.id)
+        self.assertEqual((done.status, done.sent_count, done.failed_count), (BroadcastStatus.SENT, 1, 1))
+        self.assertTrue(any(m.chat_id == self.ADMIN and "زمان‌بندی‌شده" in m.text
+                            for m in self.session.of("SendMessage")))
+        self.session.reset()
+        self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=job.send_at + 10), 0)  # تکراری نیست
+        self.assertFalse(self.session.of("CopyMessage"))
+
+    async def test_missed_and_interrupted(self):
+        await self.seed_members()
+        now = 2_000_000_000
+        late = await self.db.create_scheduled_broadcast(1, 1, 5, {}, now)
+        self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=now + 3 * 3600), 1)
+        self.assertEqual((await self.db.get_scheduled_broadcast(late)).status, BroadcastStatus.MISSED)
+        self.assertFalse(self.session.of("CopyMessage"))
+
+        stuck = await self.db.create_scheduled_broadcast(1, 1, 6, {}, now)
+        await self.db.transition_broadcast(stuck, BroadcastStatus.PENDING, BroadcastStatus.SENDING)
+        self.session.reset()
+        await scheduler.recover_interrupted(self.bot, self.db)
+        self.assertEqual((await self.db.get_scheduled_broadcast(stuck)).status, BroadcastStatus.FAILED)
+        self.assertIn("قطع", self.session.of("SendMessage")[-1].text)
+
+
+class ReminderTests(BotTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        # یک ظهر (ساعت ۱۲ به وقت تهران، داخل بازه‌ی مجاز یادآوری) به‌عنوان «اکنون» در تست‌ها
+        self.noon = int(dt.datetime(2026, 12, 3, 12, 0, tzinfo=dates.IRAN_TZ).timestamp())
+
+    async def pending(self, uid, hours_old, status=Status.PENDING):
+        """درخواستی که در لحظه‌ی «اکنونِ» تست، hours_old ساعت پیش ثبت شده است."""
+        return await self.add(uid, self.answers(BU_ALI, RES_LOCAL, JUNIOR), status,
+                              created_at=self.noon - hours_old * 3600)
+
+    def reminders(self):
+        return [m for m in self.session.of("SendMessage") if "درخواست‌های معطل" in m.text]
+
+    async def test_reminds_once_per_window_and_repeats(self):
+        await self.pending(31, 49)
+        await self.pending(32, 10)   # هنوز زود است
+        await self.pending(33, 100, Status.APPROVED)  # بررسی شده
+
+        remind = lambda now: scheduler.send_due_reminders(self.bot, self.db, self.settings, now=now)
+        self.assertEqual(await remind(self.noon), 1)
+        self.assertEqual(sorted(m.chat_id for m in self.reminders()), [1, 2])      # فقط ادمین‌ها، نه ناظر
+        self.assertIn("۲ روز و ۱ ساعت", self.reminders()[0].text)
+        self.session.reset()
+        self.assertEqual(await remind(self.noon + 3600), 0)                         # هنوز ۲۴ ساعت نگذشته
+        self.assertEqual(await remind(self.noon + 25 * 3600), 1)                    # تکرار روزانه
+        self.assertEqual(len(self.reminders()), 2)
+
+    async def test_quiet_hours_disabled_and_once_only(self):
+        await self.pending(31, 60)
+        night = self.noon - 9 * 3600  # ساعت ۳ بامداد
+        self.assertEqual(await scheduler.send_due_reminders(self.bot, self.db, self.settings, now=night), 0)
+        import dataclasses
+        off = dataclasses.replace(self.settings, reminder_after_hours=0)
+        self.assertEqual(await scheduler.send_due_reminders(self.bot, self.db, off, now=self.noon), 0)
+        once = dataclasses.replace(self.settings, reminder_repeat_hours=0)
+        self.assertEqual(await scheduler.send_due_reminders(self.bot, self.db, once, now=self.noon), 1)
+        self.assertEqual(await scheduler.send_due_reminders(self.bot, self.db, once, now=self.noon + 10 * 86400), 0)
+
+    async def test_not_marked_when_nobody_received_it(self):
+        await self.pending(31, 60)
+        self.session.blocked |= {1, 2}
+        self.assertEqual(await scheduler.send_due_reminders(self.bot, self.db, self.settings, now=self.noon), 0)
+        self.session.blocked.clear()
+        self.assertEqual(await scheduler.send_due_reminders(self.bot, self.db, self.settings, now=self.noon), 1)
+
+    async def test_reminder_buttons_open_pending_detail(self):
+        app = await self.pending(31, 60)
+        await scheduler.send_due_reminders(self.bot, self.db, self.settings, now=self.noon)
+        markup = self.reminders()[0].reply_markup
+        first = callbacks.PanelCb.unpack(markup.inline_keyboard[0][0].callback_data)
+        self.assertEqual((first.view, first.status, first.arg), (callbacks.VIEW_DETAIL, 0, app.id))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_roles_and_reminder_settings(self):
+        env = {"BOT_TOKEN": "1:x", "GROUP_ID": "-100", "ADMIN_IDS": "1,2", "VIEWER_IDS": "2, 3",
+               "REMINDER_AFTER_HOURS": "72", "REMINDER_REPEAT_HOURS": "0"}
+        from unittest import mock
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch("htn_bot.config.load_dotenv"):
+            settings = Settings.from_env()
+        self.assertTrue(settings.is_admin(1) and not settings.is_admin(3))
+        self.assertTrue(settings.is_staff(3) and not settings.is_staff(9))
+        self.assertEqual(settings.viewer_ids, frozenset({3}))  # ادمین‌ها از ناظرها حذف می‌شوند
+        self.assertEqual((settings.reminder_after_hours, settings.reminder_repeat_hours), (72, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,6 +28,18 @@ PLACE_FILTERS = (*KNOWN_PLACES, "سایر محل‌ها")
 
 PANEL_PAGE_SIZE = 5
 
+# یادآوری درخواست‌های معطل: فقط در این بازه‌ی ساعتی (به وقت تهران) پیام می‌رود تا شبانه مزاحم نشود
+REMINDER_HOUR_FROM = 9
+REMINDER_HOUR_TO = 21
+REMINDER_CHECK_SECONDS = 15 * 60
+REMINDER_MAX_LISTED = 9
+
+# پیام همگانی زمان‌بندی‌شده
+BROADCAST_CHECK_SECONDS = 20
+BROADCAST_MAX_LATE_SECONDS = 2 * 3600       # اگر بیش از این دیر شد، ارسال نمی‌شود (ربات خاموش بوده)
+BROADCAST_MAX_AHEAD_SECONDS = 60 * 86400    # حداکثر ۶۰ روز جلوتر
+BROADCAST_MIN_AHEAD_SECONDS = 60
+
 # پیشنهاد و انتقاد
 FEEDBACK_MIN_LENGTH = 5
 FEEDBACK_DAILY_LIMIT = 5  # حداکثر پیام در ۲۴ ساعت برای هر کاربر (ضد اسپم)

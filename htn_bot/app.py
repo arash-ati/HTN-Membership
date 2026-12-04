@@ -13,6 +13,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramUnauthorizedError
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
+from . import scheduler
 from .config import ConfigError, Settings
 from .database import Database
 from .handlers import get_routers
@@ -80,12 +81,21 @@ async def main(settings: Settings) -> None:
 
     bot = build_bot(settings)
     dp = build_dispatcher(settings, db)
+    background: list[asyncio.Task[None]] = []
     try:
         await _check_connection(bot)
         with contextlib.suppress(TelegramAPIError):
             await _setup_commands(bot, settings)
+        await scheduler.recover_interrupted(bot, db)
+        background = [
+            asyncio.create_task(scheduler.broadcast_loop(bot, db), name="broadcast-scheduler"),
+            asyncio.create_task(scheduler.reminder_loop(bot, db, settings), name="pending-reminders"),
+        ]
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         await bot.session.close()
 
 

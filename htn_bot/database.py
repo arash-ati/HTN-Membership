@@ -10,11 +10,14 @@ import dataclasses
 import json
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from .models import AppFilter, Application, Feedback, FeedbackKind, FeedbackStatus, Status
+from .models import (
+    AppFilter, Application, BroadcastStatus, Feedback, FeedbackKind, FeedbackStatus,
+    ScheduledBroadcast, Status,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS applications(
@@ -42,6 +45,26 @@ CREATE TABLE IF NOT EXISTS feedback(
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_user_created
     ON feedback(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS application_reminders(
+    app_id       INTEGER PRIMARY KEY,
+    last_sent_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_broadcasts(
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_by        INTEGER NOT NULL,
+    source_chat_id    INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    filters           TEXT NOT NULL,
+    send_at           INTEGER NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    sent_count        INTEGER NOT NULL DEFAULT 0,
+    failed_count      INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_broadcasts_status_time
+    ON scheduled_broadcasts(status, send_at);
 
 CREATE TABLE IF NOT EXISTS member_contacts(
     user_id    INTEGER PRIMARY KEY,
@@ -124,10 +147,13 @@ class Database:
         return _to_application(row) if row else None
 
     async def search_applications(
-        self, flt: AppFilter, *, limit: int, offset: int = 0,
+        self, flt: AppFilter | None = None, *, limit: int, offset: int = 0, **filters: Any,
     ) -> tuple[list[Application], int]:
-        """جدیدترین‌ها اول. خروجی: (درخواست‌های این صفحه، تعداد کل نتایج فیلتر)."""
-        where, params = _filter_sql(flt)
+        """جدیدترین‌ها اول. خروجی: (درخواست‌های این صفحه، تعداد کل نتایج فیلتر).
+
+        فیلتر را می‌شود به‌صورت AppFilter داد یا مستقیم با نام فیلدها (status=، place=، ...).
+        """
+        where, params = _filter_sql(flt if flt is not None else AppFilter(**filters))
         rows, total = await asyncio.to_thread(self._search_sync, "applications", where, params, limit, offset)
         return [_to_application(row) for row in rows], total
 
@@ -202,6 +228,97 @@ class Database:
             (new.value, app_id, expected.value),
         )
         return rowcount == 1
+
+    # ---------- یادآوری درخواست‌های معطل ----------
+    async def due_for_reminder(self, *, created_before: int, repeat_before: int | None) -> list[Application]:
+        """درخواست‌های در انتظارِ قدیمی‌تر از created_before که نوبت یادآوری‌شان رسیده است.
+
+        repeat_before=None: هر درخواست فقط یک بار یادآوری می‌شود؛
+        در غیر این صورت درخواستی که آخرین یادآوری‌اش قدیمی‌تر از این زمان است دوباره می‌آید.
+        """
+        rows = await asyncio.to_thread(
+            self._fetch_all_sync,
+            "SELECT a.* FROM applications a "
+            "LEFT JOIN application_reminders r ON r.app_id = a.id "
+            "WHERE a.status = ? AND a.created_at <= ? "
+            "AND (r.app_id IS NULL OR (? IS NOT NULL AND r.last_sent_at <= ?)) "
+            "ORDER BY a.created_at ASC, a.id ASC",
+            (Status.PENDING.value, created_before, repeat_before, repeat_before),
+        )
+        return [_to_application(row) for row in rows]
+
+    async def mark_reminded(self, app_ids: Sequence[int], when: int) -> None:
+        def _mark() -> None:
+            with self._connect() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO application_reminders(app_id, last_sent_at) VALUES (?, ?)",
+                    [(app_id, when) for app_id in app_ids],
+                )
+
+        await asyncio.to_thread(_mark)
+
+    # ---------- پیام همگانی زمان‌بندی‌شده ----------
+    async def create_scheduled_broadcast(
+        self, created_by: int, source_chat_id: int, source_message_id: int,
+        filters: dict[str, int], send_at: int,
+    ) -> int:
+        _, broadcast_id = await self._execute(
+            "INSERT INTO scheduled_broadcasts"
+            "(created_by, source_chat_id, source_message_id, filters, send_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (created_by, source_chat_id, source_message_id, json.dumps(filters), send_at, int(time.time())),
+        )
+        assert broadcast_id is not None
+        return broadcast_id
+
+    async def get_scheduled_broadcast(self, broadcast_id: int) -> ScheduledBroadcast | None:
+        row = await self._fetch_one("SELECT * FROM scheduled_broadcasts WHERE id = ?", (broadcast_id,))
+        return _to_broadcast(row) if row else None
+
+    async def list_scheduled_broadcasts(
+        self, status: BroadcastStatus = BroadcastStatus.PENDING
+    ) -> list[ScheduledBroadcast]:
+        rows = await asyncio.to_thread(
+            self._fetch_all_sync,
+            "SELECT * FROM scheduled_broadcasts WHERE status = ? ORDER BY send_at ASC, id ASC",
+            (status.value,),
+        )
+        return [_to_broadcast(row) for row in rows]
+
+    async def transition_broadcast(self, broadcast_id: int, expected: BroadcastStatus,
+                                   new: BroadcastStatus) -> bool:
+        """تغییر اتمیک وضعیت؛ از ارسال دوباره یا لغوِ همزمان با ارسال جلوگیری می‌کند."""
+        rowcount, _ = await self._execute(
+            "UPDATE scheduled_broadcasts SET status = ? WHERE id = ? AND status = ?",
+            (new.value, broadcast_id, expected.value),
+        )
+        return rowcount == 1
+
+    async def due_broadcasts(self, now: int) -> list[ScheduledBroadcast]:
+        rows = await asyncio.to_thread(
+            self._fetch_all_sync,
+            "SELECT * FROM scheduled_broadcasts WHERE status = ? AND send_at <= ? ORDER BY send_at ASC, id ASC",
+            (BroadcastStatus.PENDING.value, now),
+        )
+        return [_to_broadcast(row) for row in rows]
+
+    async def finish_broadcast(self, broadcast_id: int, status: BroadcastStatus,
+                               sent: int = 0, failed: int = 0) -> None:
+        await self._execute(
+            "UPDATE scheduled_broadcasts SET status = ?, sent_count = ?, failed_count = ? WHERE id = ?",
+            (status.value, sent, failed, broadcast_id),
+        )
+
+    async def fail_interrupted_broadcasts(self) -> list[ScheduledBroadcast]:
+        """ارسال‌هایی که با خاموش‌شدن ربات نیمه‌کاره ماندند؛ برای جلوگیری از ارسال تکراری «ناموفق» می‌شوند."""
+        rows = await asyncio.to_thread(
+            self._fetch_all_sync,
+            "SELECT * FROM scheduled_broadcasts WHERE status = ?", (BroadcastStatus.SENDING.value,),
+        )
+        interrupted = [_to_broadcast(row) for row in rows]
+        for item in interrupted:
+            await self.finish_broadcast(item.id, BroadcastStatus.FAILED)
+        return interrupted
 
     # ---------- پیشنهاد و انتقاد ----------
     async def create_feedback(
@@ -299,6 +416,21 @@ def _filter_sql(flt: AppFilter) -> tuple[str, list[Any]]:
         clauses.append("json_extract(answers, '$.resident') = ?")
         params.append(flt.resident)
     return (f" WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+def _to_broadcast(row: sqlite3.Row) -> ScheduledBroadcast:
+    return ScheduledBroadcast(
+        id=row["id"],
+        created_by=row["created_by"],
+        source_chat_id=row["source_chat_id"],
+        source_message_id=row["source_message_id"],
+        filters=json.loads(row["filters"]),
+        send_at=row["send_at"],
+        status=BroadcastStatus(row["status"]),
+        sent_count=row["sent_count"],
+        failed_count=row["failed_count"],
+        created_at=row["created_at"],
+    )
 
 
 def _to_feedback(row: sqlite3.Row) -> Feedback:

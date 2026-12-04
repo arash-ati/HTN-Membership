@@ -27,6 +27,13 @@ def _as_int(name: str, raw: str) -> int:
         raise ConfigError(f"مقدار {name} باید عدد باشد، نه «{raw}».") from exc
 
 
+def _non_negative(name: str, default: int) -> int:
+    value = _as_int(name, os.getenv(name, str(default)).strip() or str(default))
+    if value < 0:
+        raise ConfigError(f"مقدار {name} نباید منفی باشد.")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     bot_token: str
@@ -36,6 +43,8 @@ class Settings:
     invite_expire_days: int
     proxy_url: str | None
     viewer_ids: frozenset[int] = frozenset()  # فقط مشاهده (بدون تأیید/رد، پاسخ، پیام همگانی و خروجی)
+    reminder_after_hours: int = 48   # 0 = یادآوری خاموش
+    reminder_repeat_hours: int = 24  # 0 = برای هر درخواست فقط یک بار یادآوری
 
     def is_admin(self, user_id: int) -> bool:
         """دسترسی کامل: تأیید/رد، پاسخ به پیشنهادها، پیام همگانی و خروجی."""
@@ -72,4 +81,6 @@ class Settings:
             invite_expire_days=_as_int("INVITE_EXPIRE_DAYS", os.getenv("INVITE_EXPIRE_DAYS", "7")),
             proxy_url=os.getenv("PROXY_URL", "").strip() or None,
             viewer_ids=viewer_ids,
+            reminder_after_hours=_non_negative("REMINDER_AFTER_HOURS", 48),
+            reminder_repeat_hours=_non_negative("REMINDER_REPEAT_HOURS", 24),
         )

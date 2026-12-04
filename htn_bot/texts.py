@@ -4,6 +4,8 @@ from __future__ import annotations
 import html
 from collections.abc import Sequence
 
+from . import audience
+from .callbacks import BcCb
 from .dates import format_datetime, to_persian_digits
 from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Field, Status
 
@@ -527,7 +529,7 @@ BC_ASK_CONTENT = (
     "✍️ پیام را بفرستید.\n"
     "<i>متن، عکس، فایل و ... پذیرفته می‌شود و عیناً برای مخاطبان ارسال می‌شود.</i>"
 )
-BTN_BC_CONFIRM = "✅ ارسال برای همه"
+BTN_BC_CONFIRM = "✅ ارسال همین حالا"
 
 
 def render_broadcast_audience(count: int, filters: Sequence[str]) -> str:
@@ -544,7 +546,7 @@ def render_broadcast_audience(count: int, filters: Sequence[str]) -> str:
 def broadcast_confirm(count: int) -> str:
     return (
         f"آیا پیام بالا برای <b>{to_persian_digits(count)} نفر</b> ارسال شود؟\n"
-        "<i>پس از تأیید، ارسال قابل بازگشت نیست.</i>"
+        "<i>ارسال فوری قابل بازگشت نیست؛ برای ارسال در ساعت دیگر «زمان‌بندی» را بزنید.</i>"
     )
 
 
@@ -552,4 +554,107 @@ def broadcast_report(sent: int, failed: int) -> str:
     lines = [f"✅ <b>ارسال شد:</b> {to_persian_digits(sent)} نفر"]
     if failed:
         lines.append(f"⚠️ ناموفق: {to_persian_digits(failed)} نفر (احتمالاً ربات را مسدود کرده‌اند)")
+    return "\n".join(lines)
+
+
+# ---------- پیام همگانی زمان‌بندی‌شده ----------
+BTN_BC_SCHEDULE = "⏰ زمان‌بندی ارسال"
+BTN_BC_TOMORROW_MORNING = "🌅 فردا ۰۹:۰۰"
+BTN_BC_TOMORROW_EVENING = "🌇 فردا ۱۸:۰۰"
+BTN_BC_SCHEDULE_OK = "✅ تأیید زمان‌بندی"
+BTN_BC_SCHEDULED = "📅 زمان‌بندی‌شده‌ها"
+BC_SCHEDULE_ASK = (
+    "⏰ <b>زمان ارسال</b> را مشخص کنید.\n"
+    "یکی از دکمه‌ها را بزنید یا زمان را تایپ کنید (به وقت تهران):\n"
+    "• فقط ساعت، مثلاً <code>09:00</code> (نزدیک‌ترین زمان آینده)\n"
+    "• تاریخ شمسی و ساعت، مثلاً <code>1405/09/20 09:00</code>"
+)
+BC_TIME_INVALID = "⚠️ زمان معتبر نیست. نمونه: <code>09:00</code> یا <code>1405/09/20 09:00</code>"
+BC_TIME_TOO_SOON = "⚠️ زمان باید حداقل یک دقیقه‌ی دیگر باشد."
+BC_TIME_TOO_FAR = "⚠️ حداکثر تا ۶۰ روز آینده را می‌توان زمان‌بندی کرد."
+BC_NOT_FOUND_OR_DONE = "این پیام پیش‌تر ارسال یا لغو شده است."
+BC_CANCELLED_TOAST = "لغو شد."
+BC_SCHEDULED_EMPTY = "📭 پیام زمان‌بندی‌شده‌ای وجود ندارد."
+
+
+def broadcast_schedule_confirm(count: int, send_at: int) -> str:
+    return (
+        f"⏰ ارسال در <b>{format_datetime(send_at)}</b>\n"
+        f"👥 مخاطبان فعلی: <b>{to_persian_digits(count)} نفر</b> "
+        "<i>(لیست دقیق هنگام ارسال دوباره محاسبه می‌شود)</i>\n\n"
+        "⚠️ پیام اصلی را از چت با ربات <b>پاک نکنید</b>؛ ارسال از روی همان انجام می‌شود."
+    )
+
+
+def broadcast_scheduled(broadcast_id: int, send_at: int) -> str:
+    return (
+        f"✅ <b>زمان‌بندی شد</b> (#{to_persian_digits(broadcast_id)})\n"
+        f"⏰ {format_datetime(send_at)}\n"
+        "برای دیدن یا لغو، از «زمان‌بندی‌شده‌ها» در بخش پیام همگانی استفاده کنید."
+    )
+
+
+def render_scheduled_list(items) -> str:
+    """items: فهرست ScheduledBroadcast؛ از نزدیک‌ترین زمان."""
+    lines = ["📅 <b>پیام‌های زمان‌بندی‌شده</b>", _RULE]
+    if not items:
+        return "\n".join([*lines, BC_SCHEDULED_EMPTY])
+    cards = []
+    for position, item in enumerate(items, start=1):
+        names = audience.broadcast_names(**{k: v for k, v in item.filters.items() if k in BcCb.model_fields})
+        scope = "  ·  ".join(names) if names else "همه‌ی اعضا"
+        cards.append(
+            f"{number_badge(position)} <b>#{to_persian_digits(item.id)}</b>  ⏰ {format_datetime(item.send_at)}\n"
+            f"🔎 {html.escape(scope)}"
+        )
+    return "\n".join(lines) + "\n" + f"\n{_RULE}\n".join(cards)
+
+
+def scheduled_broadcast_report(broadcast_id: int, sent: int, failed: int) -> str:
+    return f"📢 پیام زمان‌بندی‌شده #{to_persian_digits(broadcast_id)}\n{broadcast_report(sent, failed)}"
+
+
+def broadcast_missed(broadcast) -> str:
+    return (
+        f"⚠️ پیام زمان‌بندی‌شده #{to_persian_digits(broadcast.id)} ارسال نشد.\n"
+        f"ربات در زمان مقرر ({format_datetime(broadcast.send_at)}) خاموش بود و بیش از دو ساعت دیر شد. "
+        "در صورت نیاز دوباره زمان‌بندی کنید."
+    )
+
+
+def broadcast_interrupted(broadcast) -> str:
+    return (
+        f"⚠️ ارسال پیام زمان‌بندی‌شده #{to_persian_digits(broadcast.id)} وسط کار قطع شد (ربات خاموش شد).\n"
+        "برای جلوگیری از ارسال تکراری دوباره اجرا نشد؛ در صورت نیاز دوباره زمان‌بندی کنید."
+    )
+
+
+# ---------- یادآوری درخواست‌های معطل ----------
+BTN_REMINDER_ALL = "🗂 همه‌ی درخواست‌های در انتظار"
+
+
+def age_text(seconds: int) -> str:
+    hours = max(0, seconds // 3600)
+    if hours < 48:
+        return f"{to_persian_digits(hours)} ساعت"
+    days, rest = divmod(hours, 24)
+    suffix = f" و {to_persian_digits(rest)} ساعت" if rest else ""
+    return f"{to_persian_digits(days)} روز{suffix}"
+
+
+def render_pending_reminder(apps: Sequence[Application], *, now: int, after_hours: int,
+                            max_listed: int = 9) -> str:
+    lines = [
+        "⏰ <b>درخواست‌های معطل</b>",
+        _RULE,
+        f"<b>{to_persian_digits(len(apps))}</b> درخواست بیش از "
+        f"{to_persian_digits(after_hours)} ساعت است بدون بررسی مانده:",
+    ]
+    for position, app in enumerate(apps[:max_listed], start=1):
+        lines.append(
+            f"{number_badge(position)} <b>{_display_name(app)}</b>  ·  ⏳ {age_text(now - app.created_at)}\n"
+            f"🎓 {_answer(app, Field.DEGREE)}  ·  🏫 {_answer(app, Field.PLACE)}"
+        )
+    if len(apps) > max_listed:
+        lines.append(f"و {to_persian_digits(len(apps) - max_listed)} مورد دیگر…")
     return "\n".join(lines)
