@@ -1,5 +1,8 @@
 """داده‌ی callback دکمه‌ها (کوتاه و مستقل از متن فارسی، چون تلگرام حداکثر ۶۴ بایت می‌پذیرد)."""
 from aiogram.filters.callback_data import CallbackData
+from pydantic import Field
+
+from .options import PANEL_PAGE_SIZE
 
 SHOW_RULES = "show_rules"
 MENU_HOME = "menu_home"
@@ -65,6 +68,12 @@ class PanelCb(CallbackData, prefix="panel"):
     resident: int = -1
     page: int = 0
     arg: int = 0  # در نمای جزئیات: شناسه‌ی درخواست
+
+
+class UsersCb(CallbackData, prefix="users"):
+    view: str = VIEW_LIST
+    page: int = Field(default=0, ge=0, le=(2**63 - 1) // PANEL_PAGE_SIZE)  # سقف OFFSET در SQLite
+    user_id: int = Field(default=0, ge=0, lt=2**52)  # آیدی تلگرام حداکثر ۵۲ بیت است.
 
 
 FB_DONE = "done"

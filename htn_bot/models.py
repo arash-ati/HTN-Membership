@@ -36,6 +36,13 @@ class Application:
     created_at: int = 0  # زمان ثبت (Unix timestamp، UTC)
 
 
+@dataclass(frozen=True)
+class BotUser:
+    user_id: int
+    username: str | None
+    full_name: str
+
+
 class BroadcastStatus(str, Enum):
     PENDING = "pending"        # منتظر زمان ارسال
     SENDING = "sending"

@@ -124,10 +124,10 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         await self.dp.feed_raw_update(self.bot, {"update_id": self._next(), "message": {
             "message_id": self._next(), "date": 0, "chat": _chat(uid), "from": _user(uid), **fields}})
 
-    async def click(self, uid, data):
+    async def click(self, uid, data, *, user=None, chat=None):
         await self.dp.feed_raw_update(self.bot, {"update_id": self._next(), "callback_query": {
-            "id": str(self._next()), "from": _user(uid), "chat_instance": "ci", "data": data,
-            "message": {"message_id": self._next(), "date": 0, "chat": _chat(uid),
+            "id": str(self._next()), "from": user or _user(uid), "chat_instance": "ci", "data": data,
+            "message": {"message_id": self._next(), "date": 0, "chat": chat or _chat(uid),
                         "from": {"id": 999, "is_bot": True, "first_name": "bot"}, "text": "old"}}})
 
     def edited(self):
@@ -235,6 +235,78 @@ class RolesAndPanelTests(BotTestCase):
         doc = self.session.of("SendDocument")[0]
         self.assertTrue(doc.document.filename.endswith(".xlsx"))
         self.assertIn("۲ ردیف", doc.caption)
+
+
+class UsersTests(BotTestCase):
+    def button(self, text, method="EditMessageText"):
+        markup = self.session.of(method)[-1].reply_markup
+        return next(button for row in markup.inline_keyboard for button in row if button.text == text)
+
+    async def test_existing_applicant_is_listed_once_with_latest_application(self):
+        uid = 2**40 + 123
+        old = await self.db.create_application(uid, "old_user", "Old Name", {"name": "Old Form"})
+        await self.db.transition(old.id, Status.PENDING, Status.REJECTED)
+        latest = await self.db.create_application(uid, "new_user", "Telegram Name", {"name": "<New Form>"})
+        await self.db.transition(latest.id, Status.PENDING, Status.APPROVED)
+        await self.db.save_contact(uid, "+989001234567")
+
+        await self.message(self.VIEWER, text="/start")
+        await self.click(self.VIEWER, self.button(texts.BTN_USERS, "SendMessage").callback_data)
+        self.assertIn("۲ کاربر", self.edited()[-1])  # متقاضی و ناظر
+        details = self.button("Telegram Name · @new_user").callback_data
+        await self.click(self.VIEWER, details)
+        card = self.edited()[-1]
+        for content in (f"<code>{uid}</code>", "@new_user", "&lt;New Form&gt;", f"#{latest.id}", "تأییدشده"):
+            self.assertIn(content, card)
+        self.assertNotIn("+989001234567", card)
+        self.assertEqual(self.button(texts.BTN_USER_PRIVATE_CHAT).url, "https://t.me/new_user")
+
+        await self.message(uid, text="/start", **{"from": {**_user(uid), "username": "current_user"}})
+        await self.click(self.VIEWER, callbacks.UsersCb().pack())
+        self.assertIn("۲ کاربر", self.edited()[-1])
+        details = self.button(f"U{uid} · @current_user").callback_data
+        await self.click(self.ADMIN, details)
+        self.assertIn("+989001234567", self.edited()[-1])
+        self.assertEqual(self.button(texts.BTN_USER_PRIVATE_CHAT).url, "https://t.me/current_user")
+
+    async def test_private_interactions_record_users_and_refresh_their_identity(self):
+        uid = self.STRANGER
+        await self.message(uid, text="/start", **{"from": {**_user(uid), "username": "old_handle"}})
+        await self.message(self.ADMIN, text="/users")
+        details = self.button(f"U{uid} · @old_handle", "SendMessage").callback_data
+
+        await self.click(uid, callbacks.SHOW_RULES, user={**_user(uid), "first_name": "Renamed <name>"})
+        await self.click(self.ADMIN, details)
+        card = self.edited()[-1]
+        self.assertIn("Renamed &lt;name&gt;", card)
+        self.assertIn(f"<code>{uid}</code>", card)
+        self.assertIn(texts.USERS_NO_APPLICATION, card)
+        self.assertNotIn("@old_handle", card)
+        self.assertEqual(self.button(texts.BTN_USER_PRIVATE_CHAT).url, f"tg://user?id={uid}")
+
+    async def test_back_from_details_restores_the_users_page(self):
+        for index in range(options.PANEL_PAGE_SIZE):
+            await self.db.save_bot_user(100 + index, None, f"Z{index}")
+        await self.message(self.ADMIN, text="/users")
+        await self.click(self.ADMIN, self.button(texts.BTN_PANEL_NEXT, "SendMessage").callback_data)
+        self.assertIn("صفحه ۲ از ۲", self.edited()[-1])
+        last_index = options.PANEL_PAGE_SIZE - 1
+        await self.click(self.ADMIN, self.button(f"Z{last_index} · {100 + last_index}").callback_data)
+        await self.click(self.ADMIN, self.button(texts.BTN_PANEL_BACK_TO_LIST).callback_data)
+        self.assertIn("صفحه ۲ از ۲", self.edited()[-1])
+
+    async def test_users_list_requires_a_private_staff_chat(self):
+        group = {"id": -100, "type": "supergroup"}
+        list_data = callbacks.UsersCb().pack()
+        detail_data = callbacks.UsersCb(view=callbacks.VIEW_DETAIL, user_id=self.MEMBER).pack()
+        await self.message(self.ADMIN, text="/users", chat=group)
+        for data in (list_data, detail_data):
+            await self.click(self.ADMIN, data, chat=group)
+            await self.click(self.STRANGER, data)
+        self.assertEqual(self.alerts(), [texts.NO_PERMISSION] * 4)
+        self.assertFalse(self.edited())
+        self.assertFalse(self.session.of("SendMessage"))
+        self.assertIsNone(await self.db.get_bot_user(self.ADMIN))
 
 
 class ProfileEditTests(BotTestCase):

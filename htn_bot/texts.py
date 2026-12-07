@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from . import audience
 from .callbacks import BcCb
 from .dates import format_datetime, to_persian_digits
-from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Field, Status
+from .models import Application, BotUser, Feedback, FeedbackKind, FeedbackStatus, Field, Status
 
 _RULE = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
 
@@ -214,6 +214,21 @@ def number_badge(position: int) -> str:
     return to_persian_digits(position)
 
 
+def _application_profile_sections(app: Application) -> list[list[str]]:
+    return [
+        [
+            f"🎓 <b>مقطع:</b> {_answer(app, Field.DEGREE)}",
+            f"💼 <b>رشته:</b> {_answer(app, Field.FIELD)}",
+            f"🏫 <b>محل:</b> {_answer(app, Field.PLACE)}",
+            f"📍 <b>سکونت:</b> {_answer(app, Field.RESIDENT)}",
+            f"🎯 <b>سطح:</b> {_answer(app, Field.EXPERIENCE)}",
+            f"🔗 <b>لینک‌ها:</b> {_answer(app, Field.LINKS)}",
+        ],
+        ["🛠 <b>مهارت‌ها</b>", _answer(app, Field.SKILLS)],
+        ["💡 <b>زمینه‌ی همکاری</b>", _answer(app, Field.BENEFIT)],
+    ]
+
+
 def render_application(app: Application, *, show_status: bool = False, phone: str | None = None) -> str:
     """کارت کامل یک درخواست؛ برای اعلان ادمین‌ها و نمای جزئیات پنل."""
     status = f"   {STATUS_ICONS[app.status]} <b>{STATUS_TITLES[app.status]}</b>" if show_status else ""
@@ -225,20 +240,10 @@ def render_application(app: Application, *, show_status: bool = False, phone: st
     if phone:
         identity.append(f"📱 <code>{html.escape(phone)}</code>")
 
-    profile = [
-        f"🎓 <b>مقطع:</b> {_answer(app, Field.DEGREE)}",
-        f"💼 <b>رشته:</b> {_answer(app, Field.FIELD)}",
-        f"🏫 <b>محل:</b> {_answer(app, Field.PLACE)}",
-        f"📍 <b>سکونت:</b> {_answer(app, Field.RESIDENT)}",
-        f"🎯 <b>سطح:</b> {_answer(app, Field.EXPERIENCE)}",
-        f"🔗 <b>لینک‌ها:</b> {_answer(app, Field.LINKS)}",
-    ]
     sections = [
         [f"🟣 <b>درخواست عضویت #{app.id}</b>"],
         identity,
-        profile,
-        ["🛠 <b>مهارت‌ها</b>", _answer(app, Field.SKILLS)],
-        ["💡 <b>زمینه‌ی همکاری</b>", _answer(app, Field.BENEFIT)],
+        *_application_profile_sections(app),
     ]
     return f"\n{_RULE}\n".join("\n".join(section) for section in sections)
 
@@ -299,6 +304,53 @@ def render_panel(
 
 def render_detail(app: Application, phone: str | None = None) -> str:
     return render_application(app, show_status=True, phone=phone)
+
+
+# ---------- فهرست کاربران ----------
+BTN_USERS = "👥 فهرست کاربران"
+BTN_USER_PRIVATE_CHAT = "💬 باز کردن گفت‌وگوی خصوصی"
+USERS_EMPTY = "📭 هنوز کاربری برای نمایش وجود ندارد."
+USERS_NOT_FOUND = "کاربر یافت نشد."
+USERS_NO_APPLICATION = "این کاربر هنوز درخواست عضویت ثبت نکرده است."
+
+
+def render_users_list(*, total: int, page: int, pages: int) -> str:
+    return "\n".join([
+        "👥 <b>فهرست کاربران</b>",
+        _RULE,
+        f"📄 {to_persian_digits(total)} کاربر  ·  صفحه {to_persian_digits(page + 1)} از {to_persian_digits(pages)}",
+        "برای مشاهده‌ی جزئیات، کاربر را انتخاب کنید." if total else USERS_EMPTY,
+    ])
+
+
+def user_button_label(user: BotUser) -> str:
+    name = " ".join(user.full_name.split()) or "-"
+    identifier = f"@{user.username}" if user.username else str(user.user_id)
+    return f"{name} · {identifier}"
+
+
+def render_user_detail(user: BotUser, app: Application | None, phone: str | None = None) -> str:
+    identity = [
+        f"👤 <b>نام تلگرام:</b> {html.escape(user.full_name or '-')}",
+        f"💬 <b>نام کاربری:</b> {_mention(user.username)}",
+        f"🆔 <b>آیدی تلگرام:</b> <code>{user.user_id}</code>",
+    ]
+    if phone:
+        identity.append(f"📱 <code>{html.escape(phone)}</code>")
+
+    sections = [["👤 <b>جزئیات کاربر</b>"], identity]
+    if app is None:
+        sections.append([USERS_NO_APPLICATION])
+    else:
+        sections += [
+            [
+                f"{STATUS_ICONS[app.status]} <b>درخواست عضویت #{app.id}</b>  ·  {STATUS_TITLES[app.status]}",
+                f"📝 <b>نام در فرم:</b> {_display_name(app)}",
+                f"📅 {_when(app)}",
+            ],
+            *_application_profile_sections(app),
+        ]
+    return f"\n{_RULE}\n".join("\n".join(section) for section in sections)
 
 
 # ---------- پیشنهاد و انتقاد (کاربران) ----------

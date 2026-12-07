@@ -16,7 +16,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefaul
 from . import scheduler
 from .config import ConfigError, Settings
 from .database import Database
-from .handlers import get_routers
+from .handlers import get_routers, users
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,8 @@ def _safe_proxy(url: str) -> str:
 def build_dispatcher(settings: Settings, db: Database) -> Dispatcher:
     # settings و db به‌صورت خودکار (Dependency Injection) به هندلرها داده می‌شوند
     dp = Dispatcher(settings=settings, db=db)
+    dp.message.outer_middleware(users.track_private_user)
+    dp.callback_query.outer_middleware(users.track_private_user)
     dp.include_routers(*get_routers())
     return dp
 

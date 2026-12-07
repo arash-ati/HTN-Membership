@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from .models import (
-    AppFilter, Application, BroadcastStatus, Feedback, FeedbackKind, FeedbackStatus,
+    AppFilter, Application, BotUser, BroadcastStatus, Feedback, FeedbackKind, FeedbackStatus,
     ScheduledBroadcast, Status,
 )
 
@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS applications(
 );
 CREATE INDEX IF NOT EXISTS idx_applications_user_status
     ON applications(user_id, status);
+
+CREATE TABLE IF NOT EXISTS bot_users(
+    user_id    INTEGER PRIMARY KEY,
+    username   TEXT,
+    full_name  TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS feedback(
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +79,15 @@ CREATE TABLE IF NOT EXISTS member_contacts(
 );
 """
 
+# برای کاربران قدیمی که هنوز برنگشته‌اند، مشخصات آخرین درخواست نمایش داده می‌شود.
+_USER_DIRECTORY = """(
+    SELECT user_id, username, full_name FROM bot_users
+    UNION ALL
+    SELECT app.user_id, app.username, app.full_name FROM applications AS app
+    WHERE NOT EXISTS (SELECT 1 FROM bot_users WHERE user_id = app.user_id)
+      AND app.id = (SELECT MAX(id) FROM applications WHERE user_id = app.user_id)
+)"""
+
 
 class Database:
     def __init__(self, path: str) -> None:
@@ -105,13 +120,16 @@ class Database:
         with self._connect() as conn:
             return conn.execute(sql, params).fetchall()
 
-    def _search_sync(self, table: str, where: str, params: list[Any], limit: int,
-                     offset: int) -> tuple[list[sqlite3.Row], int]:
-        # `table` و `where` فقط از رشته‌های ثابتِ همین فایل ساخته می‌شوند؛ مقدارها همیشه با ? پارامتری‌اند.
+    def _search_sync(
+        self, table: str, where: str, params: list[Any], limit: int, offset: int,
+        *, order_by: str = "created_at DESC, id DESC",
+    ) -> tuple[list[sqlite3.Row], int]:
+        # اجزای SQL از رشته‌های ثابت این فایل می‌آیند؛ مقدارها با ? پارامتری‌اند.
         with self._connect() as conn:
+            conn.execute("BEGIN")  # شمارش و صفحه از یک وضعیت دیتابیس خوانده می‌شوند.
             total = conn.execute(f"SELECT COUNT(*) FROM {table}{where}", params).fetchone()[0]
             rows = conn.execute(
-                f"SELECT * FROM {table}{where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM {table}{where} ORDER BY {order_by} LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
         return rows, total
@@ -128,6 +146,26 @@ class Database:
                 conn.executescript(_SCHEMA)
 
         await asyncio.to_thread(_init)
+
+    # ---------- کاربران ربات ----------
+    async def save_bot_user(self, user_id: int, username: str | None, full_name: str) -> None:
+        await self._execute(
+            "INSERT INTO bot_users(user_id, username, full_name) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username = excluded.username, full_name = excluded.full_name "
+            "WHERE bot_users.username IS NOT excluded.username OR bot_users.full_name IS NOT excluded.full_name",
+            (user_id, username, full_name),
+        )
+
+    async def search_bot_users(self, *, limit: int, offset: int = 0) -> tuple[list[BotUser], int]:
+        rows, total = await asyncio.to_thread(
+            self._search_sync, _USER_DIRECTORY, "", [], limit, offset,
+            order_by="full_name COLLATE NOCASE, user_id",
+        )
+        return [_to_bot_user(row) for row in rows], total
+
+    async def get_bot_user(self, user_id: int) -> BotUser | None:
+        row = await self._fetch_one(f"SELECT * FROM {_USER_DIRECTORY} WHERE user_id = ?", (user_id,))
+        return _to_bot_user(row) if row else None
 
     # ---------- درخواست‌ها ----------
     async def create_application(
@@ -457,3 +495,7 @@ def _to_application(row: sqlite3.Row) -> Application:
         status=Status(row["status"]),
         created_at=row["created_at"],
     )
+
+
+def _to_bot_user(row: sqlite3.Row) -> BotUser:
+    return BotUser(row["user_id"], row["username"], row["full_name"] or "")

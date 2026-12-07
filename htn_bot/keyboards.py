@@ -14,9 +14,9 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import callbacks, texts
-from .callbacks import BcCb, BcSchedCb, ExportCb, FbActionCb, FbPanelCb, PanelCb, StatsCb
+from .callbacks import BcCb, BcSchedCb, ExportCb, FbActionCb, FbPanelCb, PanelCb, StatsCb, UsersCb
 from .dates import to_persian_digits
-from .models import Application, Feedback, FeedbackKind, FeedbackStatus, Status
+from .models import Application, BotUser, Feedback, FeedbackKind, FeedbackStatus, Status
 
 
 GREEN = "success"
@@ -104,6 +104,7 @@ def main_menu_keyboard(*, can_register: bool, has_application: bool, is_member: 
             _button(texts.BTN_ADMIN_PANEL, callback_data=PanelCb().pack()),
             _button(texts.BTN_FB_PANEL, callback_data=FbPanelCb().pack()),
         ])
+        rows.append([_button(texts.BTN_USERS, callback_data=UsersCb().pack())])
         tools = [_button(texts.BTN_STATS, callback_data=callbacks.MENU_STATS)]
         if is_admin:
             tools.append(_button(texts.BTN_BROADCAST, callback_data=callbacks.MENU_BROADCAST))
@@ -149,6 +150,20 @@ def _panel_button(text: str, state: CallbackData, *, style: str | None = None,
     return _button(text, style=style, callback_data=state.model_copy(update=changes).pack())
 
 
+def _pagination_row(state: PanelCb | FbPanelCb | UsersCb, pages: int) -> list[InlineKeyboardButton]:
+    # در چینش راست‌به‌چپ، «بعدی» سمت چپ و «قبلی» سمت راست است.
+    row = []
+    if state.page < pages - 1:
+        row.append(_panel_button(texts.BTN_PANEL_NEXT, state, page=state.page + 1))
+    row.append(_panel_button(
+        f"{to_persian_digits(state.page + 1)} / {to_persian_digits(pages)}",
+        state, view=callbacks.VIEW_NOOP,
+    ))
+    if state.page > 0:
+        row.append(_panel_button(texts.BTN_PANEL_PREV, state, page=state.page - 1))
+    return row
+
+
 def _filter_chip(icon: str, name: str, value: str, active: bool,
                  state: PanelCb, view: str) -> InlineKeyboardButton:
     """دکمه‌ی فیلتر: بدون انتخاب «🏫 محل»، با انتخاب سبز و «🏫 ● بوعلی…»."""
@@ -184,17 +199,7 @@ def panel_list_keyboard(
             for position, app in enumerate(applications, start=1)
         ])
     if pages > 1:
-        # در چینش راست‌به‌چپ، «بعدی» سمت چپ و «قبلی» سمت راست است
-        nav: list[InlineKeyboardButton] = []
-        if state.page < pages - 1:
-            nav.append(_panel_button(texts.BTN_PANEL_NEXT, state, page=state.page + 1))
-        nav.append(_panel_button(
-            f"{to_persian_digits(state.page + 1)} / {to_persian_digits(pages)}",
-            state, view=callbacks.VIEW_NOOP,
-        ))
-        if state.page > 0:
-            nav.append(_panel_button(texts.BTN_PANEL_PREV, state, page=state.page - 1))
-        rows.append(nav)
+        rows.append(_pagination_row(state, pages))
 
     footer = [_panel_button(texts.BTN_PANEL_REFRESH, state)]
     if has_filter:
@@ -229,10 +234,10 @@ def panel_picker_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _user_link(application: Application) -> str:
-    if application.username:
-        return f"https://t.me/{application.username}"
-    return f"tg://user?id={application.user_id}"
+def _user_link(user_id: int, username: str | None) -> str:
+    if username:
+        return f"https://t.me/{username}"
+    return f"tg://user?id={user_id}"
 
 
 def panel_detail_keyboard(state: PanelCb, application: Application, *,
@@ -245,9 +250,29 @@ def panel_detail_keyboard(state: PanelCb, application: Application, *,
             _button(texts.BTN_REJECT, style=RED,
                     callback_data=callbacks.ReviewCb(action=callbacks.REJECT, app_id=application.id).pack()),
         ])
-    rows.append([_button(texts.BTN_PANEL_MESSAGE_USER, url=_user_link(application))])
+    rows.append([_button(texts.BTN_PANEL_MESSAGE_USER, url=_user_link(application.user_id, application.username))])
     rows.append([_panel_button(texts.BTN_PANEL_BACK_TO_LIST, state, view=callbacks.VIEW_LIST)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ---------- فهرست کاربران ----------
+def users_list_keyboard(state: UsersCb, users: Sequence[BotUser], pages: int) -> InlineKeyboardMarkup:
+    rows = [
+        [_panel_button(texts.user_button_label(user), state, view=callbacks.VIEW_DETAIL, user_id=user.user_id)]
+        for user in users
+    ]
+    if pages > 1:
+        rows.append(_pagination_row(state, pages))
+    rows.append([_panel_button(texts.BTN_PANEL_REFRESH, state)])
+    rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def user_detail_keyboard(state: UsersCb, user: BotUser) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_button(texts.BTN_USER_PRIVATE_CHAT, url=_user_link(user.user_id, user.username))],
+        [_panel_button(texts.BTN_PANEL_BACK_TO_LIST, state, view=callbacks.VIEW_LIST, user_id=0)],
+    ])
 
 
 # ---------- پیشنهاد و انتقاد ----------
@@ -292,16 +317,7 @@ def feedback_list_keyboard(
             for position, item in enumerate(items, start=1)
         ])
     if pages > 1:
-        nav: list[InlineKeyboardButton] = []
-        if state.page < pages - 1:
-            nav.append(_panel_button(texts.BTN_PANEL_NEXT, state, page=state.page + 1))
-        nav.append(_panel_button(
-            f"{to_persian_digits(state.page + 1)} / {to_persian_digits(pages)}",
-            state, view=callbacks.VIEW_NOOP,
-        ))
-        if state.page > 0:
-            nav.append(_panel_button(texts.BTN_PANEL_PREV, state, page=state.page - 1))
-        rows.append(nav)
+        rows.append(_pagination_row(state, pages))
     footer = [_panel_button(texts.BTN_PANEL_REFRESH, state)]
     if has_filter:
         footer.append(_button(texts.BTN_PANEL_RESET, callback_data=FbPanelCb().pack()))
