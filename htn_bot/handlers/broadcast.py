@@ -6,7 +6,6 @@ import time
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
@@ -18,16 +17,16 @@ from ..config import Settings
 from ..database import Database
 from ..dates import parse_schedule_time, tomorrow_at
 from ..menu import main_menu
-from ..models import AppFilter, BroadcastStatus
+from ..models import AppFilter, AuditAction, BroadcastStatus
 from ..states import Broadcast
-from .common import remember_prompt, remove_prompt_buttons
+from .common import edit_screen, remember_prompt, remove_prompt_buttons
 from .filters import IsAdmin
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="broadcast")
 router.message.filter(F.chat.type == ChatType.PRIVATE, IsAdmin())
-router.callback_query.filter(IsAdmin())
+router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE, IsAdmin())
 
 Screen = tuple[str, InlineKeyboardMarkup]
 
@@ -86,14 +85,6 @@ _PICKER_VIEWS = (
 )
 
 
-async def _edit(message: Message, text: str, markup: InlineKeyboardMarkup | None) -> None:
-    try:
-        await message.edit_text(text, reply_markup=markup)
-    except TelegramBadRequest as error:
-        if "message is not modified" not in str(error):  # کلیک روی همان گزینه‌ی قبلی بی‌خطر است
-            raise
-
-
 # ---------- انتخاب مخاطبان ----------
 @router.message(Command("broadcast"))
 async def on_broadcast_command(message: Message, state: FSMContext, db: Database) -> None:
@@ -140,7 +131,7 @@ async def on_audience_navigation(callback: CallbackQuery, callback_data: BcCb, d
     else:
         text, markup = await _audience_screen(db, callback_data)
     await callback.answer()
-    await _edit(message, text, markup)
+    await edit_screen(message, text, markup)
 
 
 # ---------- فهرست پیام‌های زمان‌بندی‌شده ----------
@@ -163,13 +154,15 @@ async def on_scheduled_action(callback: CallbackQuery, callback_data: BcSchedCb,
         return
     if callback_data.action == callbacks.BCS_CANCEL:
         cancelled = await db.transition_broadcast(
-            callback_data.arg, BroadcastStatus.PENDING, BroadcastStatus.CANCELLED)
+            callback_data.arg, BroadcastStatus.PENDING, BroadcastStatus.CANCELLED,
+            actor_id=callback.from_user.id,
+        )
         await callback.answer(texts.BC_CANCELLED_TOAST if cancelled else texts.BC_NOT_FOUND_OR_DONE,
                               show_alert=not cancelled)
     else:
         await callback.answer()
     text, markup = await _scheduled_screen(db)
-    await _edit(message, text, markup)
+    await edit_screen(message, text, markup)
 
 
 # ---------- نوشتن پیام ----------
@@ -198,6 +191,7 @@ async def on_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot,
 
     flt = BcCb(**data.get("filters", {}))
     recipients = await db.member_user_ids(_filter(flt))
+    await db.record_admin_action(callback.from_user.id, AuditAction.BROADCAST_NOW)
     sent, failed = await deliver(bot, recipients, data["source_chat_id"], data["source_message_id"])
     logger.info("پیام همگانی توسط %s: %d موفق، %d ناموفق", callback.from_user.id, sent, failed)
 

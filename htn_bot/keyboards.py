@@ -14,9 +14,12 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import callbacks, texts
-from .callbacks import BcCb, BcSchedCb, ExportCb, FbActionCb, FbPanelCb, PanelCb, StatsCb, UsersCb
+from .callbacks import (
+    AuditCb, BcCb, BcSchedCb, ExportCb, FbActionCb, FbPanelCb, NotesCb, PanelCb, StatsCb,
+    UserMessageCb, UsersCb,
+)
 from .dates import to_persian_digits
-from .models import Application, BotUser, Feedback, FeedbackKind, FeedbackStatus, Status
+from .models import Application, BotUser, Feedback, FeedbackKind, FeedbackStatus, NoteTarget, Status
 
 
 GREEN = "success"
@@ -110,7 +113,10 @@ def main_menu_keyboard(*, can_register: bool, has_application: bool, is_member: 
             tools.append(_button(texts.BTN_BROADCAST, callback_data=callbacks.MENU_BROADCAST))
         rows.append(tools)
         if is_admin:
-            rows.append([_button(texts.BTN_EXPORT, callback_data=callbacks.MENU_EXPORT)])
+            rows.append([
+                _button(texts.BTN_EXPORT, callback_data=callbacks.MENU_EXPORT),
+                _button(texts.BTN_ADMIN_AUDIT, callback_data=AuditCb().pack()),
+            ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -150,7 +156,8 @@ def _panel_button(text: str, state: CallbackData, *, style: str | None = None,
     return _button(text, style=style, callback_data=state.model_copy(update=changes).pack())
 
 
-def _pagination_row(state: PanelCb | FbPanelCb | UsersCb, pages: int) -> list[InlineKeyboardButton]:
+def _pagination_row(state: PanelCb | FbPanelCb | UsersCb | NotesCb | AuditCb,
+                    pages: int) -> list[InlineKeyboardButton]:
     # در چینش راست‌به‌چپ، «بعدی» سمت چپ و «قبلی» سمت راست است.
     row = []
     if state.page < pages - 1:
@@ -165,7 +172,7 @@ def _pagination_row(state: PanelCb | FbPanelCb | UsersCb, pages: int) -> list[In
 
 
 def _filter_chip(icon: str, name: str, value: str, active: bool,
-                 state: PanelCb, view: str) -> InlineKeyboardButton:
+                 state: CallbackData, view: str) -> InlineKeyboardButton:
     """دکمه‌ی فیلتر: بدون انتخاب «🏫 محل»، با انتخاب سبز و «🏫 ● بوعلی…»."""
     text = f"{icon} ● {_short(value)}" if active else f"{icon} {name}"
     return _panel_button(text, state, style=GREEN if active else None, view=view)
@@ -240,6 +247,14 @@ def _user_link(user_id: int, username: str | None) -> str:
     return f"tg://user?id={user_id}"
 
 
+def _admin_user_tools(user_id: int, target: NoteTarget, target_id: int) -> list[InlineKeyboardButton]:
+    return [
+        _button(texts.BTN_MESSAGE_VIA_BOT, callback_data=UserMessageCb(user_id=user_id).pack()),
+        _button(texts.BTN_ADMIN_NOTES,
+                callback_data=NotesCb(target=target, target_id=target_id, view=callbacks.VIEW_OPEN).pack()),
+    ]
+
+
 def panel_detail_keyboard(state: PanelCb, application: Application, *,
                           can_review: bool = True) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
@@ -250,14 +265,23 @@ def panel_detail_keyboard(state: PanelCb, application: Application, *,
             _button(texts.BTN_REJECT, style=RED,
                     callback_data=callbacks.ReviewCb(action=callbacks.REJECT, app_id=application.id).pack()),
         ])
-    rows.append([_button(texts.BTN_PANEL_MESSAGE_USER, url=_user_link(application.user_id, application.username))])
+    if can_review:
+        rows.append(_admin_user_tools(application.user_id, NoteTarget.APPLICATION, application.id))
+    rows.append([_button(texts.BTN_USER_PRIVATE_CHAT, url=_user_link(application.user_id, application.username))])
     rows.append([_panel_button(texts.BTN_PANEL_BACK_TO_LIST, state, view=callbacks.VIEW_LIST)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ---------- فهرست کاربران ----------
-def users_list_keyboard(state: UsersCb, users: Sequence[BotUser], pages: int) -> InlineKeyboardMarkup:
-    rows = [
+def users_list_keyboard(state: UsersCb, users: Sequence[BotUser], pages: int, *,
+                        status_label: str = "") -> InlineKeyboardMarkup:
+    rows = [[
+        _filter_chip("📌", "وضعیت", status_label, state.status >= 0, state, callbacks.VIEW_PICK_STATUS),
+        _panel_button(texts.BTN_USERS_SEARCH, state, view=callbacks.VIEW_SEARCH),
+    ]]
+    if state.search:
+        rows.append([_panel_button(texts.BTN_USERS_CLEAR_SEARCH, state, search=0, page=0)])
+    rows += [
         [_panel_button(texts.user_button_label(user), state, view=callbacks.VIEW_DETAIL, user_id=user.user_id)]
         for user in users
     ]
@@ -268,11 +292,30 @@ def users_list_keyboard(state: UsersCb, users: Sequence[BotUser], pages: int) ->
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def user_detail_keyboard(state: UsersCb, user: BotUser) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+def user_detail_keyboard(state: UsersCb, user: BotUser, *, is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [_admin_user_tools(user.user_id, NoteTarget.USER, user.user_id)] if is_admin else []
+    rows += [
         [_button(texts.BTN_USER_PRIVATE_CHAT, url=_user_link(user.user_id, user.username))],
         [_panel_button(texts.BTN_PANEL_BACK_TO_LIST, state, view=callbacks.VIEW_LIST, user_id=0)],
-    ])
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ---------- یادداشت‌ها و گزارش فعالیت ----------
+def admin_notes_keyboard(state: NotesCb, pages: int) -> InlineKeyboardMarkup:
+    rows = [[_panel_button(texts.BTN_ADMIN_ADD_NOTE, state, style=GREEN, view=callbacks.VIEW_ADD)]]
+    if pages > 1:
+        rows.append(_pagination_row(state, pages))
+    rows.append([_panel_button(texts.BTN_PANEL_REFRESH, state)])
+    rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def audit_keyboard(state: AuditCb, pages: int) -> InlineKeyboardMarkup:
+    rows = [_pagination_row(state, pages)] if pages > 1 else []
+    rows.append([_panel_button(texts.BTN_PANEL_REFRESH, state)])
+    rows.append([_button(texts.BTN_HOME, callback_data=callbacks.MENU_HOME)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ---------- پیشنهاد و انتقاد ----------

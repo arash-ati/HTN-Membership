@@ -1,5 +1,5 @@
 """منوی اصلی، قوانین، وضعیت درخواست و انصراف."""
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -10,6 +10,7 @@ from ..config import Settings
 from ..database import Database
 from ..menu import main_menu
 from ..models import Status
+from .common import remove_prompt_buttons
 
 router = Router(name="start")
 router.message.filter(F.chat.type == ChatType.PRIVATE)
@@ -17,7 +18,8 @@ router.message.filter(F.chat.type == ChatType.PRIVATE)
 
 @router.message(CommandStart())
 @router.message(Command("menu"))
-async def on_start(message: Message, state: FSMContext, db: Database, settings: Settings) -> None:
+async def on_start(message: Message, state: FSMContext, bot: Bot, db: Database, settings: Settings) -> None:
+    await remove_prompt_buttons(bot, message.chat.id, state)
     await state.clear()
     if message.from_user:
         await message.answer(texts.WELCOME, reply_markup=await main_menu(db, settings, message.from_user.id))
@@ -83,10 +85,11 @@ async def on_cancel_button(callback: CallbackQuery, state: FSMContext, db: Datab
 
 
 @router.message(Command("cancel"))
-async def on_cancel(message: Message, state: FSMContext, db: Database, settings: Settings) -> None:
+async def on_cancel(message: Message, state: FSMContext, bot: Bot, db: Database, settings: Settings) -> None:
     if message.from_user is None:
         return
     had_state = await state.get_state() is not None
+    await remove_prompt_buttons(bot, message.chat.id, state)
     await state.clear()
     await message.answer(
         texts.CANCELLED if had_state else texts.NOTHING_TO_CANCEL,

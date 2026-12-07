@@ -10,13 +10,14 @@ import dataclasses
 import json
 import sqlite3
 import time
+import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 from .models import (
-    AppFilter, Application, BotUser, BroadcastStatus, Feedback, FeedbackKind, FeedbackStatus,
-    ScheduledBroadcast, Status,
+    AdminNote, AppFilter, Application, AuditAction, AuditEntry, BotUser, BroadcastStatus, Feedback,
+    FeedbackKind, FeedbackStatus, NoteTarget, ScheduledBroadcast, Status,
 )
 
 _SCHEMA = """
@@ -27,10 +28,13 @@ CREATE TABLE IF NOT EXISTS applications(
     full_name  TEXT,
     answers    TEXT NOT NULL,
     status     TEXT NOT NULL DEFAULT 'pending',
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    rejection_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_applications_user_status
     ON applications(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_applications_user_latest
+    ON applications(user_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS bot_users(
     user_id    INTEGER PRIMARY KEY,
@@ -77,16 +81,59 @@ CREATE TABLE IF NOT EXISTS member_contacts(
     phone      TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS admin_notes(
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    target     TEXT NOT NULL CHECK (target IN ('application', 'user')),
+    target_id  INTEGER NOT NULL,
+    author_id  INTEGER NOT NULL,
+    body       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_notes_target
+    ON admin_notes(target, target_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS admin_audit(
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id   INTEGER NOT NULL,
+    action     TEXT NOT NULL,
+    target_id  INTEGER,
+    created_at INTEGER NOT NULL
+);
 """
 
 # برای کاربران قدیمی که هنوز برنگشته‌اند، مشخصات آخرین درخواست نمایش داده می‌شود.
 _USER_DIRECTORY = """(
-    SELECT user_id, username, full_name FROM bot_users
+    SELECT tracked.user_id, tracked.username, tracked.full_name, app.status, app.answers
+      FROM bot_users AS tracked
+      LEFT JOIN applications AS app ON app.id = (
+          SELECT MAX(id) FROM applications WHERE user_id = tracked.user_id
+      )
     UNION ALL
-    SELECT app.user_id, app.username, app.full_name FROM applications AS app
+    SELECT app.user_id, app.username, app.full_name, app.status, app.answers FROM applications AS app
     WHERE NOT EXISTS (SELECT 1 FROM bot_users WHERE user_id = app.user_id)
       AND app.id = (SELECT MAX(id) FROM applications WHERE user_id = app.user_id)
 )"""
+
+_SEARCH_TRANSLATION = str.maketrans("كي۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "کی01234567890123456789")
+_AUDIT_INSERT = "INSERT INTO admin_audit(actor_id, action, target_id, created_at) VALUES (?, ?, ?, ?)"
+_AuditWrite = tuple[int, AuditAction, int | None]
+
+_REVIEW_ACTIONS = {
+    Status.APPROVED: AuditAction.APPLICATION_APPROVED,
+    Status.REJECTED: AuditAction.APPLICATION_REJECTED,
+    Status.PENDING: AuditAction.APPROVAL_REVERTED,
+}
+_BROADCAST_OUTCOMES = {
+    BroadcastStatus.SENT: AuditAction.BROADCAST_SENT,
+    BroadcastStatus.MISSED: AuditAction.BROADCAST_MISSED,
+    BroadcastStatus.FAILED: AuditAction.BROADCAST_INTERRUPTED,
+}
+
+
+def _search_key(value: str | None) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value) if value is not None else "")
+    return " ".join(normalized.casefold().translate(_SEARCH_TRANSLATION).split())
 
 
 class Database:
@@ -98,6 +145,7 @@ class Database:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self._path)
         conn.row_factory = sqlite3.Row
+        conn.create_function("search_key", 1, _search_key, deterministic=True)
         try:
             yield conn
             conn.commit()
@@ -107,9 +155,15 @@ class Database:
         finally:
             conn.close()
 
-    def _execute_sync(self, sql: str, params: tuple[Any, ...]) -> tuple[int, int | None]:
+    def _execute_sync(self, sql: str, params: tuple[Any, ...],
+                      audit: _AuditWrite | None = None) -> tuple[int, int | None]:
         with self._connect() as conn:
             cursor = conn.execute(sql, params)
+            if audit is not None and cursor.rowcount == 1:
+                actor, action, target_id = audit
+                # ساخت یک پیام زمان‌بندی‌شده هنوز شناسه ندارد؛ آن را از INSERT می‌گیریم.
+                target = cursor.lastrowid if target_id is None else target_id
+                conn.execute(_AUDIT_INSERT, (actor, action.value, target, int(time.time())))
             return cursor.rowcount, cursor.lastrowid
 
     def _fetch_one_sync(self, sql: str, params: tuple[Any, ...]) -> sqlite3.Row | None:
@@ -134,8 +188,9 @@ class Database:
             ).fetchall()
         return rows, total
 
-    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> tuple[int, int | None]:
-        return await asyncio.to_thread(self._execute_sync, sql, params)
+    async def _execute(self, sql: str, params: tuple[Any, ...] = (), *,
+                       audit: _AuditWrite | None = None) -> tuple[int, int | None]:
+        return await asyncio.to_thread(self._execute_sync, sql, params, audit)
 
     async def _fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
         return await asyncio.to_thread(self._fetch_one_sync, sql, params)
@@ -144,6 +199,10 @@ class Database:
         def _init() -> None:
             with self._connect() as conn:
                 conn.executescript(_SCHEMA)
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(applications)")}
+                if "rejection_reason" not in columns:
+                    conn.execute("ALTER TABLE applications ADD COLUMN rejection_reason TEXT")
 
         await asyncio.to_thread(_init)
 
@@ -156,9 +215,37 @@ class Database:
             (user_id, username, full_name),
         )
 
-    async def search_bot_users(self, *, limit: int, offset: int = 0) -> tuple[list[BotUser], int]:
+    async def search_bot_users(
+        self, *, limit: int, offset: int = 0, status: Status | None = None,
+        without_application: bool = False, query: str = "",
+    ) -> tuple[list[BotUser], int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if without_application:
+            clauses.append("status IS NULL")
+        elif status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+
+        if key := _search_key(query):
+            if key.isdecimal():
+                clauses.append("user_id = ?")
+                number = key.lstrip("0") or "0"
+                params.append(int(number) if len(number) <= 16 else None)  # آیدی تلگرام حداکثر ۵۲ بیت
+            elif key.startswith("@"):
+                clauses.append("instr(search_key(username), ?) > 0 AND ? <> ''")
+                handle = key[1:].strip()
+                params.extend((handle, handle))
+            else:
+                clauses.append(
+                    "(instr(search_key(full_name), ?) > 0 OR instr(search_key(username), ?) > 0 "
+                    "OR instr(search_key(json_extract(answers, '$.name')), ?) > 0)"
+                )
+                params.extend((key, key, key))
+
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         rows, total = await asyncio.to_thread(
-            self._search_sync, _USER_DIRECTORY, "", [], limit, offset,
+            self._search_sync, _USER_DIRECTORY, where, params, limit, offset,
             order_by="full_name COLLATE NOCASE, user_id",
         )
         return [_to_bot_user(row) for row in rows], total
@@ -166,6 +253,37 @@ class Database:
     async def get_bot_user(self, user_id: int) -> BotUser | None:
         row = await self._fetch_one(f"SELECT * FROM {_USER_DIRECTORY} WHERE user_id = ?", (user_id,))
         return _to_bot_user(row) if row else None
+
+    # ---------- یادداشت داخلی و رویدادهای مدیریت ----------
+    async def add_admin_note(self, target: NoteTarget, target_id: int, author_id: int, body: str) -> None:
+        action = AuditAction.APPLICATION_NOTE_ADDED if target is NoteTarget.APPLICATION else AuditAction.USER_NOTE_ADDED
+        await self._execute(
+            "INSERT INTO admin_notes(target, target_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (target.value, target_id, author_id, body, int(time.time())),
+            audit=(author_id, action, target_id),
+        )
+
+    async def search_admin_notes(
+        self, target: NoteTarget, target_id: int, *, limit: int, offset: int = 0,
+    ) -> tuple[list[AdminNote], int]:
+        rows, total = await asyncio.to_thread(
+            self._search_sync, "admin_notes", " WHERE target = ? AND target_id = ?",
+            [target.value, target_id], limit, offset, order_by="id DESC",
+        )
+        return [AdminNote(row["author_id"], row["body"], row["created_at"]) for row in rows], total
+
+    async def record_admin_action(self, actor_id: int, action: AuditAction, target_id: int | None = None) -> None:
+        await self._execute(_AUDIT_INSERT, (actor_id, action.value, target_id, int(time.time())))
+
+    async def search_admin_audit(self, *, limit: int, offset: int = 0) -> tuple[list[AuditEntry], int]:
+        rows, total = await asyncio.to_thread(
+            self._search_sync, "admin_audit", "", [], limit, offset, order_by="id DESC",
+        )
+        entries = [
+            AuditEntry(row["actor_id"], AuditAction(row["action"]), row["target_id"], row["created_at"])
+            for row in rows
+        ]
+        return entries, total
 
     # ---------- درخواست‌ها ----------
     async def create_application(
@@ -256,14 +374,16 @@ class Database:
         )
         return row is not None
 
-    async def transition(self, app_id: int, expected: Status, new: Status) -> bool:
+    async def transition(self, app_id: int, expected: Status, new: Status, *,
+                         actor_id: int | None = None, rejection_reason: str | None = None) -> bool:
         """تغییر وضعیت به‌صورت اتمیک؛ فقط اگر وضعیت فعلی همان `expected` باشد موفق می‌شود.
 
         این کار از تأیید/رد دوباره‌ی یک درخواست (کلیک همزمان دو ادمین) جلوگیری می‌کند.
         """
         rowcount, _ = await self._execute(
-            "UPDATE applications SET status = ? WHERE id = ? AND status = ?",
-            (new.value, app_id, expected.value),
+            "UPDATE applications SET status = ?, rejection_reason = ? WHERE id = ? AND status = ?",
+            (new.value, rejection_reason if new is Status.REJECTED else None, app_id, expected.value),
+            audit=None if actor_id is None else (actor_id, _REVIEW_ACTIONS[new], app_id),
         )
         return rowcount == 1
 
@@ -305,6 +425,7 @@ class Database:
             "(created_by, source_chat_id, source_message_id, filters, send_at, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (created_by, source_chat_id, source_message_id, json.dumps(filters), send_at, int(time.time())),
+            audit=(created_by, AuditAction.BROADCAST_SCHEDULED, None),
         )
         assert broadcast_id is not None
         return broadcast_id
@@ -324,11 +445,15 @@ class Database:
         return [_to_broadcast(row) for row in rows]
 
     async def transition_broadcast(self, broadcast_id: int, expected: BroadcastStatus,
-                                   new: BroadcastStatus) -> bool:
+                                    new: BroadcastStatus, *, actor_id: int | None = None) -> bool:
         """تغییر اتمیک وضعیت؛ از ارسال دوباره یا لغوِ همزمان با ارسال جلوگیری می‌کند."""
+        audit = (actor_id, AuditAction.BROADCAST_CANCELLED, broadcast_id) if (
+            actor_id is not None and new is BroadcastStatus.CANCELLED
+        ) else None
         rowcount, _ = await self._execute(
             "UPDATE scheduled_broadcasts SET status = ? WHERE id = ? AND status = ?",
             (new.value, broadcast_id, expected.value),
+            audit=audit,
         )
         return rowcount == 1
 
@@ -341,11 +466,14 @@ class Database:
         return [_to_broadcast(row) for row in rows]
 
     async def finish_broadcast(self, broadcast_id: int, status: BroadcastStatus,
-                               sent: int = 0, failed: int = 0) -> None:
-        await self._execute(
-            "UPDATE scheduled_broadcasts SET status = ?, sent_count = ?, failed_count = ? WHERE id = ?",
-            (status.value, sent, failed, broadcast_id),
+                                sent: int = 0, failed: int = 0, *, actor_id: int | None = None) -> bool:
+        rowcount, _ = await self._execute(
+            "UPDATE scheduled_broadcasts SET status = ?, sent_count = ?, failed_count = ? "
+            "WHERE id = ? AND status = ?",
+            (status.value, sent, failed, broadcast_id, BroadcastStatus.SENDING.value),
+            audit=None if actor_id is None else (actor_id, _BROADCAST_OUTCOMES[status], broadcast_id),
         )
+        return rowcount == 1
 
     async def fail_interrupted_broadcasts(self) -> list[ScheduledBroadcast]:
         """ارسال‌هایی که با خاموش‌شدن ربات نیمه‌کاره ماندند؛ برای جلوگیری از ارسال تکراری «ناموفق» می‌شوند."""
@@ -353,9 +481,11 @@ class Database:
             self._fetch_all_sync,
             "SELECT * FROM scheduled_broadcasts WHERE status = ?", (BroadcastStatus.SENDING.value,),
         )
-        interrupted = [_to_broadcast(row) for row in rows]
-        for item in interrupted:
-            await self.finish_broadcast(item.id, BroadcastStatus.FAILED)
+        interrupted = []
+        for row in rows:
+            item = _to_broadcast(row)
+            if await self.finish_broadcast(item.id, BroadcastStatus.FAILED, actor_id=item.created_by):
+                interrupted.append(item)
         return interrupted
 
     # ---------- پیشنهاد و انتقاد ----------
@@ -407,10 +537,11 @@ class Database:
         return {FeedbackStatus(row["status"]): row["n"] for row in rows}
 
     async def transition_feedback(self, feedback_id: int, expected: FeedbackStatus,
-                                  new: FeedbackStatus) -> bool:
+                                   new: FeedbackStatus, *, actor_id: int | None = None) -> bool:
         rowcount, _ = await self._execute(
             "UPDATE feedback SET status = ? WHERE id = ? AND status = ?",
             (new.value, feedback_id, expected.value),
+            audit=None if actor_id is None else (actor_id, AuditAction.FEEDBACK_REVIEWED, feedback_id),
         )
         return rowcount == 1
 
@@ -494,6 +625,7 @@ def _to_application(row: sqlite3.Row) -> Application:
         answers=json.loads(row["answers"]),
         status=Status(row["status"]),
         created_at=row["created_at"],
+        rejection_reason=row["rejection_reason"],
     )
 
 

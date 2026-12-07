@@ -7,7 +7,10 @@ from collections.abc import Sequence
 from . import audience
 from .callbacks import BcCb
 from .dates import format_datetime, to_persian_digits
-from .models import Application, BotUser, Feedback, FeedbackKind, FeedbackStatus, Field, Status
+from .models import (
+    AdminNote, Application, AuditAction, AuditEntry, BotUser, Feedback, FeedbackKind, FeedbackStatus,
+    Field, NoteTarget, Status,
+)
 
 _RULE = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
 
@@ -67,7 +70,7 @@ def my_status(app: Application) -> str:
         body = "این بار تأیید نشد. می‌توانید دوباره درخواست دهید."
     else:
         body = "در حال بررسی است. ⏳"
-    return f"{STATUS_ICONS[app.status]} <b>درخواست #{number}</b>\n{body}\n📅 {when}"
+    return f"{STATUS_ICONS[app.status]} <b>درخواست #{number}</b>\n{body}\n📅 {when}{_rejection_details(app)}"
 
 
 # ---------- مراحل پرسش‌نامه ----------
@@ -146,6 +149,17 @@ REJECTED = (
     "برای راهنمایی می‌توانید با مدیران در ارتباط باشید."
 )
 
+
+def _rejection_details(app: Application) -> str:
+    if app.status is Status.REJECTED and app.rejection_reason:
+        return f"\n\n📝 <b>دلیل رد:</b>\n{html.escape(app.rejection_reason)}"
+    return ""
+
+
+def rejected(app: Application) -> str:
+    return f"{REJECTED}{_rejection_details(app)}"
+
+
 # ---------- شماره‌ی تماس ----------
 CONTACT_REQUEST = (
     "📱 <b>شماره‌ی تماس</b> (اختیاری)\n"
@@ -175,6 +189,28 @@ ADMIN_REJECTED_TOAST = "رد شد."
 ADMIN_DELIVERY_FAILED = "⚠️ ارسال پیام به کاربر ممکن نشد (احتمالاً ربات را مسدود کرده است)."
 ADMIN_CONTACT_USAGE = "نحوه‌ی استفاده: <code>/contact USER_ID</code>"
 ADMIN_CONTACT_NOT_FOUND = "شماره‌ای برای این کاربر ثبت نشده است."
+BTN_MESSAGE_VIA_BOT = "✉️ ارسال پیام با ربات"
+ADMIN_MESSAGE_SENT = "✅ پیام برای کاربر ارسال شد."
+
+
+def ask_rejection_reason(app_id: int, limit: int) -> str:
+    return (
+        f"✍️ <b>دلیل رد درخواست #{app_id}</b> را بنویسید.\n"
+        f"با ارسال متن، درخواست رد می‌شود و دلیل برای متقاضی فرستاده می‌شود. "
+        f"حداکثر {to_persian_digits(limit)} کاراکتر."
+    )
+
+
+def ask_user_message(user: BotUser, limit: int) -> str:
+    return (
+        "✍️ <b>پیام از طرف تیم مدیریت</b>\n"
+        f"گیرنده: {html.escape(user.full_name or '-')} · <code>{user.user_id}</code>\n\n"
+        f"متن را بنویسید تا ربات آن را برای کاربر بفرستد (حداکثر {to_persian_digits(limit)} کاراکتر)."
+    )
+
+
+def message_from_admin(body: str) -> str:
+    return f"✉️ <b>پیام تیم مدیریت HTN</b>\n\n{html.escape(body)}"
 
 
 def verdict(approved_: bool, reviewer: str) -> str:
@@ -263,7 +299,6 @@ BTN_PANEL_BACK = "🔙 بازگشت"
 BTN_PANEL_BACK_TO_LIST = "🔙 بازگشت به فهرست"
 BTN_PANEL_PREV = "▶️ قبلی"
 BTN_PANEL_NEXT = "بعدی ◀️"
-BTN_PANEL_MESSAGE_USER = "💬 ارسال پیام به کاربر"
 
 
 def render_panel_item(position: int, app: Application) -> str:
@@ -302,25 +337,43 @@ def render_panel(
     return f"{header}\n" + f"\n{_RULE}\n".join(items)
 
 
-def render_detail(app: Application, phone: str | None = None) -> str:
-    return render_application(app, show_status=True, phone=phone)
+def render_detail(app: Application, phone: str | None = None, *, show_reason: bool = False) -> str:
+    card = render_application(app, show_status=True, phone=phone)
+    return f"{card}{_rejection_details(app)}" if show_reason else card
 
 
 # ---------- فهرست کاربران ----------
 BTN_USERS = "👥 فهرست کاربران"
 BTN_USER_PRIVATE_CHAT = "💬 باز کردن گفت‌وگوی خصوصی"
+BTN_USERS_SEARCH = "🔎 جستجو"
+BTN_USERS_CLEAR_SEARCH = "✖️ پاک‌کردن جستجو"
 USERS_EMPTY = "📭 هنوز کاربری برای نمایش وجود ندارد."
 USERS_NOT_FOUND = "کاربر یافت نشد."
 USERS_NO_APPLICATION = "این کاربر هنوز درخواست عضویت ثبت نکرده است."
+USERS_PICK_STATUS = "📌 <b>وضعیت آخرین درخواست عضویت</b>؟"
+USERS_SEARCH_PROMPT = "🔎 نام، نام کاربری یا آیدی عددی کاربر را بنویسید:"
+USERS_SEARCH_EXPIRED = "این جستجو دیگر فعال نیست. دوباره جستجو کنید."
+USERS_STATUS_LABELS = (
+    *(STATUS_TITLES[status] for status in audience.STATUS_FILTERS),
+    "بدون درخواست",
+)
 
 
-def render_users_list(*, total: int, page: int, pages: int) -> str:
-    return "\n".join([
+def render_users_list(*, total: int, page: int, pages: int, status: str | None = None, query: str = "") -> str:
+    lines = [
         "👥 <b>فهرست کاربران</b>",
         _RULE,
+    ]
+    if status:
+        lines.append(f"📌 <b>وضعیت:</b> {status}")
+    if query:
+        lines.append(f"🔎 <b>جستجو:</b> {html.escape(query)}")
+    empty = PANEL_EMPTY if status or query else USERS_EMPTY
+    lines += [
         f"📄 {to_persian_digits(total)} کاربر  ·  صفحه {to_persian_digits(page + 1)} از {to_persian_digits(pages)}",
-        "برای مشاهده‌ی جزئیات، کاربر را انتخاب کنید." if total else USERS_EMPTY,
-    ])
+        "برای مشاهده‌ی جزئیات، کاربر را انتخاب کنید." if total else empty,
+    ]
+    return "\n".join(lines)
 
 
 def user_button_label(user: BotUser) -> str:
@@ -329,7 +382,8 @@ def user_button_label(user: BotUser) -> str:
     return f"{name} · {identifier}"
 
 
-def render_user_detail(user: BotUser, app: Application | None, phone: str | None = None) -> str:
+def render_user_detail(user: BotUser, app: Application | None, phone: str | None = None,
+                       *, show_reason: bool = False) -> str:
     identity = [
         f"👤 <b>نام تلگرام:</b> {html.escape(user.full_name or '-')}",
         f"💬 <b>نام کاربری:</b> {_mention(user.username)}",
@@ -350,7 +404,78 @@ def render_user_detail(user: BotUser, app: Application | None, phone: str | None
             ],
             *_application_profile_sections(app),
         ]
-    return f"\n{_RULE}\n".join("\n".join(section) for section in sections)
+    card = f"\n{_RULE}\n".join("\n".join(section) for section in sections)
+    return f"{card}{_rejection_details(app)}" if show_reason and app else card
+
+
+# ---------- یادداشت‌های داخلی ----------
+BTN_ADMIN_NOTES = "🗒 یادداشت‌های داخلی"
+BTN_ADMIN_ADD_NOTE = "➕ افزودن یادداشت"
+ADMIN_NOTES_EMPTY = "📭 هنوز یادداشتی ثبت نشده است."
+ADMIN_NOTE_SAVED = "✅ یادداشت داخلی ثبت شد."
+
+
+def _note_target(target: NoteTarget, target_id: int) -> str:
+    if target is NoteTarget.APPLICATION:
+        return f"درخواست #{target_id}"
+    return f"کاربر <code>{target_id}</code>"
+
+
+def ask_admin_note(target: NoteTarget, target_id: int, limit: int) -> str:
+    return (
+        f"✍️ یادداشت برای {_note_target(target, target_id)} را بنویسید.\n"
+        f"فقط ادمین‌ها آن را می‌بینند (حداکثر {to_persian_digits(limit)} کاراکتر)."
+    )
+
+
+def render_admin_notes(target: NoteTarget, target_id: int, notes: Sequence[AdminNote],
+                       *, page: int, pages: int) -> str:
+    header = (
+        f"🗒 <b>یادداشت‌های داخلی</b> · {_note_target(target, target_id)}\n"
+        f"صفحه {to_persian_digits(page + 1)} از {to_persian_digits(pages)}"
+    )
+    items = [
+        f"👤 <code>{note.author_id}</code>  ·  📅 {format_datetime(note.created_at)}\n{html.escape(note.body)}"
+        for note in notes
+    ]
+    return f"\n{_RULE}\n".join([header, *(items or [ADMIN_NOTES_EMPTY])])
+
+
+# ---------- گزارش فعالیت ادمین‌ها ----------
+BTN_ADMIN_AUDIT = "🧾 گزارش فعالیت ادمین‌ها"
+AUDIT_EMPTY = "📭 هنوز فعالیتی ثبت نشده است."
+_AUDIT_TITLES = {
+    AuditAction.APPLICATION_APPROVED: "✅ تأیید درخواست",
+    AuditAction.APPLICATION_REJECTED: "❌ رد درخواست",
+    AuditAction.APPROVAL_REVERTED: "↩️ بازگشت درخواست به «در انتظار» (خطای ساخت لینک)",
+    AuditAction.APPLICATION_NOTE_ADDED: "🗒 افزودن یادداشت به درخواست",
+    AuditAction.USER_NOTE_ADDED: "🗒 افزودن یادداشت به کاربر",
+    AuditAction.USER_MESSAGED: "✉️ ارسال پیام به کاربر",
+    AuditAction.USER_MESSAGE_FAILED: "⚠️ ارسال ناموفق پیام به کاربر",
+    AuditAction.FEEDBACK_REVIEWED: "✅ بررسی پیشنهاد یا انتقاد",
+    AuditAction.FEEDBACK_REPLIED: "💬 پاسخ به پیشنهاد یا انتقاد",
+    AuditAction.BROADCAST_NOW: "📢 شروع ارسال پیام همگانی فوری",
+    AuditAction.BROADCAST_SCHEDULED: "⏰ ثبت پیام همگانی زمان‌بندی‌شده",
+    AuditAction.BROADCAST_CANCELLED: "🗑 لغو پیام همگانی زمان‌بندی‌شده",
+    AuditAction.BROADCAST_SENT: "📢 پایان ارسال پیام همگانی زمان‌بندی‌شده",
+    AuditAction.BROADCAST_MISSED: "⌛ زمان ارسال پیام همگانی گذشت",
+    AuditAction.BROADCAST_INTERRUPTED: "⚠️ ارسال پیام همگانی قطع شد",
+}
+
+
+def render_audit_log(entries: Sequence[AuditEntry], *, page: int, pages: int, total: int) -> str:
+    header = (
+        f"<b>{BTN_ADMIN_AUDIT}</b>\n"
+        f"{to_persian_digits(total)} رویداد  ·  صفحه {to_persian_digits(page + 1)} از {to_persian_digits(pages)}"
+    )
+    items = []
+    for entry in entries:
+        target = f" · <code>{entry.target_id}</code>" if entry.target_id is not None else ""
+        items.append(
+            f"<b>{_AUDIT_TITLES[entry.action]}</b>{target}\n"
+            f"ادمین: <code>{entry.actor_id}</code>  ·  📅 {format_datetime(entry.created_at)}"
+        )
+    return f"\n{_RULE}\n".join([header, *(items or [AUDIT_EMPTY])])
 
 
 # ---------- پیشنهاد و انتقاد (کاربران) ----------

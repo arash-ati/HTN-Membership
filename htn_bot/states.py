@@ -24,6 +24,16 @@ class AdminReply(StatesGroup):
     text = State()
 
 
+class AdminInput(StatesGroup):
+    rejection_reason = State()
+    note = State()
+    user_message = State()
+
+
+class UsersSearch(StatesGroup):
+    query = State()
+
+
 class ProfileEdit(StatesGroup):
     skills = State()
     links = State()

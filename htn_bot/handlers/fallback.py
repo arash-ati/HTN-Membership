@@ -23,6 +23,7 @@ async def on_unknown_message(message: Message, db: Database, settings: Settings)
 # دکمه‌های بخش‌های مدیریتی؛ اگر کاربرِ بدون دسترسی (یا ناظر) روی آن‌ها بزند
 _STAFF_ONLY_PREFIXES = (
     "panel:", "users:", "fbpanel:", "stats:", "review:", "fbact:", "bc:", "bcs:", "bc_", "export:",
+    "usermsg:", "notes:", "audit:",
     callbacks.MENU_STATS, callbacks.MENU_BROADCAST, callbacks.MENU_EXPORT,
 )
 

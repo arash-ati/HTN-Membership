@@ -2,6 +2,7 @@
 from aiogram.filters.callback_data import CallbackData
 from pydantic import Field
 
+from .models import NoteTarget
 from .options import PANEL_PAGE_SIZE
 
 SHOW_RULES = "show_rules"
@@ -41,10 +42,12 @@ class ChoiceCb(CallbackData, prefix="choice"):
 
 class ReviewCb(CallbackData, prefix="review"):
     action: str
-    app_id: int
+    app_id: int = Field(gt=0, lt=2**63)
 
 
 # نمایش‌های پنل مدیریت
+_MAX_PAGE = (2**63 - 1) // PANEL_PAGE_SIZE  # سقف OFFSET در SQLite
+_MAX_TELEGRAM_ID = 2**52 - 1
 VIEW_LIST = "list"
 VIEW_DETAIL = "detail"
 VIEW_PICK_STATUS = "pick_status"
@@ -56,6 +59,9 @@ VIEW_PICK_RESIDENT = "pick_resident"
 VIEW_EXPORT = "export"
 VIEW_COMPOSE = "compose"
 VIEW_NOOP = "noop"
+VIEW_SEARCH = "search"
+VIEW_ADD = "add"
+VIEW_OPEN = "open"
 
 
 class PanelCb(CallbackData, prefix="panel"):
@@ -72,8 +78,32 @@ class PanelCb(CallbackData, prefix="panel"):
 
 class UsersCb(CallbackData, prefix="users"):
     view: str = VIEW_LIST
-    page: int = Field(default=0, ge=0, le=(2**63 - 1) // PANEL_PAGE_SIZE)  # سقف OFFSET در SQLite
-    user_id: int = Field(default=0, ge=0, lt=2**52)  # آیدی تلگرام حداکثر ۵۲ بیت است.
+    page: int = Field(default=0, ge=0, le=_MAX_PAGE)
+    user_id: int = Field(default=0, ge=0, le=_MAX_TELEGRAM_ID)
+    status: int = Field(default=-1, ge=-1, le=3)  # ۳ یعنی بدون درخواست
+    search: int = Field(default=0, ge=0, lt=2**31)  # شناسه‌ی پیام حاوی عبارت جستجو
+
+    @classmethod
+    def unpack(cls, value: str) -> "UsersCb":
+        if value.count(":") == 3:  # دکمه‌های فهرست کاربران قبل از اضافه‌شدن جستجو و فیلتر
+            value += ":-1:0"
+        return super().unpack(value)
+
+
+class UserMessageCb(CallbackData, prefix="usermsg"):
+    user_id: int = Field(gt=0, le=_MAX_TELEGRAM_ID)
+
+
+class NotesCb(CallbackData, prefix="notes"):
+    target: NoteTarget
+    target_id: int = Field(gt=0, lt=2**63)
+    view: str = VIEW_LIST
+    page: int = Field(default=0, ge=0, le=_MAX_PAGE)
+
+
+class AuditCb(CallbackData, prefix="audit"):
+    view: str = VIEW_LIST
+    page: int = Field(default=0, ge=0, le=_MAX_PAGE)
 
 
 FB_DONE = "done"

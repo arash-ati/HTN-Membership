@@ -27,6 +27,7 @@ KNOWN_PLACES = tuple(place for place in PLACES if place != OTHER_PLACE)
 PLACE_FILTERS = (*KNOWN_PLACES, "سایر محل‌ها")
 
 PANEL_PAGE_SIZE = 5
+USER_SEARCH_MAX_LENGTH = 100
 
 # یادآوری درخواست‌های معطل: فقط در این بازه‌ی ساعتی (به وقت تهران) پیام می‌رود تا شبانه مزاحم نشود
 REMINDER_HOUR_FROM = 9
@@ -76,4 +77,6 @@ MAX_LENGTH = {
     "benefit": 1000,
     "feedback": 1000,
     "reply": 1000,
+    "rejection_reason": 500,
+    "admin_note": 350,
 }

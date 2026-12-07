@@ -15,14 +15,14 @@ from ..config import Settings
 from ..database import Database
 from ..menu import main_menu
 from ..messaging import try_send
-from ..models import FeedbackStatus
+from ..models import AuditAction, FeedbackStatus
 from ..states import AdminReply
 from .common import TEXT
 from .filters import IsAdmin
 
 router = Router(name="feedback_admin")
 router.message.filter(F.chat.type == ChatType.PRIVATE, IsAdmin())
-router.callback_query.filter(IsAdmin())
+router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE, IsAdmin())
 
 
 def _without_done_button(markup: InlineKeyboardMarkup | None, feedback_id: int) -> InlineKeyboardMarkup:
@@ -41,7 +41,9 @@ async def on_done(callback: CallbackQuery, callback_data: FbActionCb, db: Databa
     if feedback is None:
         await callback.answer(texts.FB_NOT_FOUND, show_alert=True)
         return
-    if not await db.transition_feedback(feedback.id, FeedbackStatus.NEW, FeedbackStatus.DONE):
+    if not await db.transition_feedback(
+        feedback.id, FeedbackStatus.NEW, FeedbackStatus.DONE, actor_id=callback.from_user.id,
+    ):
         await callback.answer(texts.FB_ALREADY_DONE, show_alert=True)
         return
 
@@ -94,6 +96,8 @@ async def on_reply_text(message: Message, state: FSMContext, db: Database, setti
     if not delivered:
         await message.answer(texts.FB_REPLY_FAILED, reply_markup=admin_menu)
         return
+    if message.from_user:
+        await db.record_admin_action(message.from_user.id, AuditAction.FEEDBACK_REPLIED, feedback.id)
     await db.transition_feedback(feedback.id, FeedbackStatus.NEW, FeedbackStatus.DONE)
     await message.answer(texts.FB_REPLY_SENT, reply_markup=admin_menu)
 

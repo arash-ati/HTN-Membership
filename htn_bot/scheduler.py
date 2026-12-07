@@ -79,17 +79,17 @@ async def _run_broadcast(bot: Bot, db: Database, broadcast: ScheduledBroadcast, 
         return  # همزمان لغو شد یا نمونه‌ی دیگری آن را برداشت
 
     if now - broadcast.send_at > options.BROADCAST_MAX_LATE_SECONDS:
-        await db.finish_broadcast(broadcast.id, BroadcastStatus.MISSED)
-        await try_send(bot, broadcast.created_by, texts.broadcast_missed(broadcast))
+        if await db.finish_broadcast(broadcast.id, BroadcastStatus.MISSED, actor_id=broadcast.created_by):
+            await try_send(bot, broadcast.created_by, texts.broadcast_missed(broadcast))
         return
 
     flt = _filter_of(broadcast)
     recipients = await db.member_user_ids(audience.build_filter(
         place=flt.place, degree=flt.degree, level=flt.level, resident=flt.resident))
     sent, failed = await deliver(bot, recipients, broadcast.source_chat_id, broadcast.source_message_id)
-    await db.finish_broadcast(broadcast.id, BroadcastStatus.SENT, sent, failed)
-    logger.info("پیام همگانی زمان‌بندی‌شده #%s: %d موفق، %d ناموفق", broadcast.id, sent, failed)
-    await try_send(bot, broadcast.created_by, texts.scheduled_broadcast_report(broadcast.id, sent, failed))
+    if await db.finish_broadcast(broadcast.id, BroadcastStatus.SENT, sent, failed, actor_id=broadcast.created_by):
+        logger.info("پیام همگانی زمان‌بندی‌شده #%s: %d موفق، %d ناموفق", broadcast.id, sent, failed)
+        await try_send(bot, broadcast.created_by, texts.scheduled_broadcast_report(broadcast.id, sent, failed))
 
 
 async def run_due_broadcasts(bot: Bot, db: Database, *, now: int | None = None) -> int:

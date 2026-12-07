@@ -11,6 +11,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramUnauthorizedError
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
 from . import scheduler
@@ -31,7 +32,7 @@ def _safe_proxy(url: str) -> str:
 
 def build_dispatcher(settings: Settings, db: Database) -> Dispatcher:
     # settings و db به‌صورت خودکار (Dependency Injection) به هندلرها داده می‌شوند
-    dp = Dispatcher(settings=settings, db=db)
+    dp = Dispatcher(settings=settings, db=db, users_searches={}, events_isolation=SimpleEventIsolation())
     dp.message.outer_middleware(users.track_private_user)
     dp.callback_query.outer_middleware(users.track_private_user)
     dp.include_routers(*get_routers())

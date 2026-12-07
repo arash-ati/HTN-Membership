@@ -5,7 +5,6 @@ import math
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
@@ -14,12 +13,13 @@ from ..audience import STATUS_FILTERS
 from ..callbacks import PanelCb
 from ..config import Settings
 from ..database import Database
+from .common import edit_screen
 from .filters import IsStaff
 
 router = Router(name="panel")
 # اطلاعات اعضا فقط در چت خصوصی با ادمین یا ناظر نمایش داده می‌شود
 router.message.filter(F.chat.type == ChatType.PRIVATE, IsStaff())
-router.callback_query.filter(IsStaff())
+router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE, IsStaff())
 
 STATUS_LABELS = tuple(texts.STATUS_TITLES[status] for status in STATUS_FILTERS)
 STATUS_PICKER_LABELS = tuple(
@@ -92,7 +92,7 @@ async def _detail_screen(db: Database, state: PanelCb, *, is_admin: bool) -> Scr
         return None
     phone = await db.get_contact(application.user_id) if is_admin else None  # شماره فقط برای ادمین
     return (
-        texts.render_detail(application, phone),
+        texts.render_detail(application, phone, show_reason=is_admin),
         keyboards.panel_detail_keyboard(state, application, can_review=is_admin),
     )
 
@@ -137,10 +137,5 @@ async def on_panel_navigation(callback: CallbackQuery, callback_data: PanelCb,
     else:
         screen = await _list_screen(db, callback_data, can_export=is_admin)
 
-    text, markup = screen
-    try:
-        await message.edit_text(text, reply_markup=markup)
-    except TelegramBadRequest as error:
-        if "message is not modified" not in str(error):  # کلیک روی همان فیلتر قبلی بی‌خطر است
-            raise
+    await edit_screen(message, *screen)
     await callback.answer()

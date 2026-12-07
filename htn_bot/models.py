@@ -34,6 +34,7 @@ class Application:
     answers: dict[str, str]
     status: Status
     created_at: int = 0  # زمان ثبت (Unix timestamp، UTC)
+    rejection_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,44 @@ class BotUser:
     user_id: int
     username: str | None
     full_name: str
+
+
+class NoteTarget(str, Enum):
+    APPLICATION = "application"
+    USER = "user"
+
+
+@dataclass(frozen=True)
+class AdminNote:
+    author_id: int
+    body: str
+    created_at: int
+
+
+class AuditAction(str, Enum):
+    APPLICATION_APPROVED = "application_approved"
+    APPLICATION_REJECTED = "application_rejected"
+    APPROVAL_REVERTED = "approval_reverted"
+    APPLICATION_NOTE_ADDED = "application_note_added"
+    USER_NOTE_ADDED = "user_note_added"
+    USER_MESSAGED = "user_messaged"
+    USER_MESSAGE_FAILED = "user_message_failed"
+    FEEDBACK_REVIEWED = "feedback_reviewed"
+    FEEDBACK_REPLIED = "feedback_replied"
+    BROADCAST_NOW = "broadcast_now"
+    BROADCAST_SCHEDULED = "broadcast_scheduled"
+    BROADCAST_CANCELLED = "broadcast_cancelled"
+    BROADCAST_SENT = "broadcast_sent"
+    BROADCAST_MISSED = "broadcast_missed"
+    BROADCAST_INTERRUPTED = "broadcast_interrupted"
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    actor_id: int
+    action: AuditAction
+    target_id: int | None
+    created_at: int
 
 
 class BroadcastStatus(str, Enum):

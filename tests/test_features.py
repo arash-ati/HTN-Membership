@@ -13,14 +13,14 @@ import unittest
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.types import Message, MessageId
+from aiogram.types import ChatInviteLink, Message, MessageId
 
 from htn_bot import audience, broadcasting, callbacks, dates, export, keyboards, options, scheduler, stats, texts
 from htn_bot.app import build_dispatcher
 from htn_bot.config import Settings
 from htn_bot.database import Database
 from htn_bot.handlers import get_routers
-from htn_bot.models import BroadcastStatus, Status
+from htn_bot.models import AuditAction, BotUser, BroadcastStatus, FeedbackKind, NoteTarget, Status
 
 BU_ALI, PAYAM = "دانشگاه بوعلی سینا", "دانشگاه پیام نور"
 RES_LOCAL, RES_DORM, RES_OTHER = options.RESIDENCY
@@ -34,6 +34,7 @@ class FakeSession(BaseSession):
         super().__init__()
         self.calls = []
         self.blocked = set(blocked)
+        self.invite_failed = False
         self._counter = 1000
 
     async def close(self):
@@ -49,6 +50,13 @@ class FakeSession(BaseSession):
             raise TelegramForbiddenError(method=method, message="blocked")
         if name == "CopyMessage":
             return MessageId(message_id=1)
+        if name == "CreateChatInviteLink":
+            if self.invite_failed:
+                raise TelegramForbiddenError(method=method, message="invite forbidden")
+            return ChatInviteLink(
+                invite_link="https://t.me/+test", creator={"id": bot.id, "is_bot": True, "first_name": "bot"},
+                creates_join_request=False, is_primary=False, is_revoked=False,
+            )
         if name in ("SendMessage", "EditMessageText", "SendDocument"):
             self._counter += 1
             return Message.model_validate({
@@ -124,17 +132,25 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         await self.dp.feed_raw_update(self.bot, {"update_id": self._next(), "message": {
             "message_id": self._next(), "date": 0, "chat": _chat(uid), "from": _user(uid), **fields}})
 
-    async def click(self, uid, data, *, user=None, chat=None):
+    async def click(self, uid, data, *, user=None, chat=None, markup=None):
+        fields = {} if markup is None else {"reply_markup": markup.model_dump(exclude_none=True)}
         await self.dp.feed_raw_update(self.bot, {"update_id": self._next(), "callback_query": {
             "id": str(self._next()), "from": user or _user(uid), "chat_instance": "ci", "data": data,
             "message": {"message_id": self._next(), "date": 0, "chat": chat or _chat(uid),
-                        "from": {"id": 999, "is_bot": True, "first_name": "bot"}, "text": "old"}}})
+                        "from": {"id": 999, "is_bot": True, "first_name": "bot"}, "text": "old", **fields}}})
 
     def edited(self):
         return [m.text for m in self.session.of("EditMessageText")]
 
     def alerts(self):
         return [m.text for m in self.session.of("AnswerCallbackQuery") if m.show_alert]
+
+    def buttons(self, method="EditMessageText"):
+        markup = self.session.of(method)[-1].reply_markup
+        return {button.text: button for row in markup.inline_keyboard for button in row}
+
+    def button(self, text, method="EditMessageText"):
+        return self.buttons(method)[text]
 
 
 class DatesTests(unittest.TestCase):
@@ -202,6 +218,10 @@ class AudienceAndExportTests(BotTestCase):
         check(keyboards.broadcast_confirm_keyboard())
         check(keyboards.schedule_time_keyboard())
         check(keyboards.stats_keyboard(callbacks.StatsCb(status=2, period=1)))
+        user = BotUser(2**52 - 1, "test_user", "Test User")
+        users = callbacks.UsersCb(status=3, search=2**31 - 1, page=(2**63 - 1) // options.PANEL_PAGE_SIZE)
+        check(keyboards.users_list_keyboard(users, [user], users.page + 1))
+        check(keyboards.user_detail_keyboard(users.model_copy(update={"user_id": user.user_id}), user, is_admin=True))
 
 
 class RolesAndPanelTests(BotTestCase):
@@ -238,10 +258,6 @@ class RolesAndPanelTests(BotTestCase):
 
 
 class UsersTests(BotTestCase):
-    def button(self, text, method="EditMessageText"):
-        markup = self.session.of(method)[-1].reply_markup
-        return next(button for row in markup.inline_keyboard for button in row if button.text == text)
-
     async def test_existing_applicant_is_listed_once_with_latest_application(self):
         uid = 2**40 + 123
         old = await self.db.create_application(uid, "old_user", "Old Name", {"name": "Old Form"})
@@ -308,6 +324,218 @@ class UsersTests(BotTestCase):
         self.assertFalse(self.session.of("SendMessage"))
         self.assertIsNone(await self.db.get_bot_user(self.ADMIN))
 
+    async def test_filters_by_latest_status_and_users_without_applications(self):
+        old = await self.db.create_application(self.MEMBER, "old_user", "Old Name", {})
+        await self.db.transition(old.id, Status.PENDING, Status.REJECTED)
+        await self.db.create_application(self.MEMBER, "current", "Pending Name", {})
+        rejected = await self.db.create_application(self.REJECTED_USER, None, "Rejected Name", {})
+        await self.db.transition(rejected.id, Status.PENDING, Status.REJECTED)
+        await self.db.save_bot_user(self.STRANGER, None, "Never Applied")
+
+        # دکمه‌ی ذخیره‌شده از نسخه‌ی قبل هم فهرست را باز می‌کند.
+        await self.click(self.VIEWER, "users:list:0:0")
+        picker = self.button("📌 وضعیت").callback_data
+        for status, matching in ((Status.PENDING, "Pending Name · @current"),
+                                 (Status.REJECTED, f"Rejected Name · {self.REJECTED_USER}")):
+            await self.click(self.VIEWER, picker)
+            await self.click(self.VIEWER, self.button(texts.STATUS_TITLES[status]).callback_data)
+            self.assertIn("۱ کاربر", self.edited()[-1])
+            self.assertIn(matching, self.buttons())
+            self.assertNotIn("Old Name · @old_user", self.buttons())
+
+        await self.click(self.VIEWER, picker)
+        await self.click(self.VIEWER, self.button(texts.USERS_STATUS_LABELS[-1]).callback_data)
+        self.assertIn("۲ کاربر", self.edited()[-1])  # ناظر و کاربری که فرم ندارد
+        self.assertIn(f"Never Applied · {self.STRANGER}", self.buttons())
+        self.assertNotIn("Pending Name · @current", self.buttons())
+
+    async def test_search_combines_with_status_and_survives_pagination_and_back(self):
+        for index in range(options.PANEL_PAGE_SIZE + 1):
+            await self.add(200 + index, {"name": "ÉQUIPE <HTN>"})
+        await self.add(300, {"name": "ÉQUIPE <HTN>"}, Status.REJECTED)
+
+        await self.click(self.ADMIN, callbacks.UsersCb(status=1).pack())
+        await self.click(self.ADMIN, self.button(texts.BTN_USERS_SEARCH).callback_data)
+        await self.message(self.ADMIN, text="équipe <htn>")
+        self.assertIn("équipe &lt;htn&gt;", self.session.of("SendMessage")[-1].text)
+        await self.click(self.ADMIN, self.button(texts.BTN_PANEL_NEXT, "SendMessage").callback_data)
+        self.assertIn("صفحه ۲ از ۲", self.edited()[-1])
+        uid = 200 + options.PANEL_PAGE_SIZE
+        await self.click(self.ADMIN, self.button(f"U{uid} · @u{uid}").callback_data)
+        await self.click(self.ADMIN, self.button(texts.BTN_PANEL_BACK_TO_LIST).callback_data)
+        self.assertIn("صفحه ۲ از ۲", self.edited()[-1])
+        self.assertIn("équipe &lt;htn&gt;", self.edited()[-1])
+        await self.click(self.ADMIN, self.button(texts.BTN_USERS_CLEAR_SEARCH).callback_data)
+        self.assertNotIn("équipe", self.edited()[-1])
+        self.assertIn(texts.STATUS_TITLES[Status.APPROVED], self.edited()[-1])
+
+    async def test_search_matches_telegram_name_handle_and_exact_localized_id(self):
+        await self.db.save_bot_user(42, "SomeHandle42", "آرش کیانی")
+        await self.db.save_bot_user(142, "OtherHandle", "آرش دیگر")
+        search = callbacks.UsersCb(view=callbacks.VIEW_SEARCH).pack()
+        for query in ("كياني", "@SOMEHANDLE", "۰۴۲"):
+            await self.click(self.VIEWER, search)
+            await self.message(self.VIEWER, text=query)
+            self.assertIn("۱ کاربر", self.session.of("SendMessage")[-1].text)
+            self.assertIn("آرش کیانی · @SomeHandle42", self.buttons("SendMessage"))
+        old_result = self.button("آرش کیانی · @SomeHandle42", "SendMessage").callback_data
+        await self.click(self.VIEWER, search)
+        await self.message(self.VIEWER, text="%_'")
+        self.assertIn(texts.PANEL_EMPTY, self.session.of("SendMessage")[-1].text)
+        await self.click(self.VIEWER, old_result)
+        self.assertEqual(self.alerts()[-1], texts.USERS_SEARCH_EXPIRED)
+
+
+class AdminActionsTests(BotTestCase):
+    async def test_rejection_preserves_the_first_reason_and_notifies_only_the_applicant(self):
+        app = await self.db.create_application(self.MEMBER, None, "Applicant", {})
+        panel = callbacks.PanelCb(view=callbacks.VIEW_DETAIL, arg=app.id).pack()
+        await self.click(self.ADMIN, panel)
+        reject = self.button(texts.BTN_REJECT).callback_data
+        markup = self.session.of("EditMessageText")[-1].reply_markup
+        await self.click(self.ADMIN, reject, markup=markup)
+        self.assertEqual((await self.db.get_application(app.id)).status, Status.PENDING)
+        await self.message(self.ADMIN, text="/cancel")
+        await self.message(self.ADMIN, text="this should not reject")
+        self.assertEqual((await self.db.get_application(app.id)).status, Status.PENDING)
+
+        for actor in (self.ADMIN, 2):
+            await self.click(actor, reject, markup=markup)
+        await self.message(self.ADMIN, text="  ")
+        self.assertEqual(self.session.of("SendMessage")[-1].text, texts.USE_TEXT)
+        self.session.reset()
+
+        await asyncio.gather(self.message(self.ADMIN, text="<First reason>"), self.message(2, text="<Second reason>"))
+        rejected = await self.db.get_application(app.id)
+        self.assertEqual(rejected.status, Status.REJECTED)
+        self.assertIn(rejected.rejection_reason, ("<First reason>", "<Second reason>"))
+        notifications = [method.text for method in self.session.of("SendMessage") if method.chat_id == self.MEMBER]
+        self.assertEqual(notifications, [texts.rejected(rejected)])
+        self.assertIn(f"&lt;{rejected.rejection_reason[1:-1]}&gt;", notifications[0])
+        self.assertIn(texts.ADMIN_ALREADY_REVIEWED, [m.text for m in self.session.of("SendMessage")])
+        self.assertIn(texts.BTN_PANEL_BACK_TO_LIST, self.buttons())
+        self.assertIn(texts.BTN_MESSAGE_VIA_BOT, self.buttons())
+        self.assertNotIn(texts.BTN_REJECT, self.buttons())
+        entries, total = await self.db.search_admin_audit(limit=5)
+        actor = self.ADMIN if rejected.rejection_reason == "<First reason>" else 2
+        self.assertEqual(total, 1)
+        self.assertEqual((entries[0].actor_id, entries[0].action, entries[0].target_id),
+                         (actor, AuditAction.APPLICATION_REJECTED, app.id))
+
+        await self.click(self.MEMBER, callbacks.MENU_STATUS)
+        self.assertEqual(self.edited()[-1], texts.my_status(rejected))
+        self.assertIn("دلیل رد", self.edited()[-1])
+        await self.click(self.VIEWER, panel)
+        self.assertNotIn("دلیل رد", self.edited()[-1])
+
+    async def test_approval_rollback_and_retry_are_audited(self):
+        app = await self.db.create_application(self.MEMBER, None, "Applicant", {})
+        approve = callbacks.ReviewCb(action=callbacks.APPROVE, app_id=app.id).pack()
+        self.session.invite_failed = True
+        with self.assertLogs("htn_bot.handlers.admin", level="ERROR"):
+            await self.click(2, approve)
+        self.assertEqual((await self.db.get_application(app.id)).status, Status.PENDING)
+        self.assertEqual(self.alerts(), [texts.ADMIN_INVITE_FAILED])
+        self.session.invite_failed = False
+        await self.click(self.ADMIN, approve)
+        await self.click(2, approve)
+        self.assertEqual((await self.db.get_application(app.id)).status, Status.APPROVED)
+        self.assertEqual(len(self.session.of("CreateChatInviteLink")), 2)
+        entries, _ = await self.db.search_admin_audit(limit=10)
+        self.assertEqual([(entry.actor_id, entry.action, entry.target_id) for entry in entries], [
+            (self.ADMIN, AuditAction.APPLICATION_APPROVED, app.id),
+            (2, AuditAction.APPROVAL_REVERTED, app.id),
+            (2, AuditAction.APPLICATION_APPROVED, app.id),
+        ])
+
+    async def test_internal_notes_are_separate_by_target_and_require_an_admin(self):
+        app = await self.db.create_application(self.MEMBER, None, "Applicant", {})
+        detail = callbacks.PanelCb(view=callbacks.VIEW_DETAIL, arg=app.id).pack()
+        await self.click(self.VIEWER, detail)
+        self.assertNotIn(texts.BTN_ADMIN_NOTES, self.buttons())
+        await self.click(self.ADMIN, detail)
+        app_notes = self.button(texts.BTN_ADMIN_NOTES).callback_data
+        await self.click(self.ADMIN, app_notes)
+        await self.click(self.ADMIN, self.button(texts.BTN_ADMIN_ADD_NOTE, "SendMessage").callback_data)
+        await self.message(self.ADMIN, text="<internal application note>")
+        await self.click(2, app_notes)
+        self.assertIn("&lt;internal application note&gt;", self.session.of("SendMessage")[-1].text)
+
+        await self.click(self.ADMIN, callbacks.UsersCb(view=callbacks.VIEW_DETAIL, user_id=self.MEMBER).pack())
+        user_notes = self.button(texts.BTN_ADMIN_NOTES).callback_data
+        await self.click(self.ADMIN, user_notes)
+        self.assertIn(texts.ADMIN_NOTES_EMPTY, self.session.of("SendMessage")[-1].text)
+        await self.click(self.ADMIN, self.button(texts.BTN_ADMIN_ADD_NOTE, "SendMessage").callback_data)
+        await self.message(self.ADMIN, text="User note")
+        for target, target_id, body in ((NoteTarget.APPLICATION, app.id, "<internal application note>"),
+                                        (NoteTarget.USER, self.MEMBER, "User note")):
+            notes, total = await self.db.search_admin_notes(target, target_id, limit=5)
+            self.assertEqual(total, 1)
+            self.assertEqual((notes[0].author_id, notes[0].body), (self.ADMIN, body))
+        entries, _ = await self.db.search_admin_audit(limit=5)
+        self.assertEqual([(entry.action, entry.target_id) for entry in entries], [
+            (AuditAction.USER_NOTE_ADDED, self.MEMBER), (AuditAction.APPLICATION_NOTE_ADDED, app.id),
+        ])
+
+        self.session.reset()
+        await self.click(self.VIEWER, app_notes)
+        await self.click(self.ADMIN, user_notes, chat={"id": -100, "type": "supergroup"})
+        self.assertEqual(self.alerts(), [texts.NO_PERMISSION] * 2)
+        self.assertFalse(self.session.of("SendMessage"))
+        self.assertFalse(self.edited())
+
+    async def test_send_via_bot_from_both_cards_reports_blocked_user(self):
+        await self.db.save_bot_user(self.STRANGER, None, "No application")
+        group = {"id": -100, "type": "supergroup"}
+        await self.click(self.ADMIN, callbacks.UsersCb(view=callbacks.VIEW_DETAIL, user_id=self.STRANGER).pack())
+        send = self.button(texts.BTN_MESSAGE_VIA_BOT).callback_data
+        await self.click(self.VIEWER, send)
+        await self.click(self.ADMIN, send, chat=group)
+        self.assertEqual(self.alerts(), [texts.NO_PERMISSION] * 2)
+        await self.click(self.ADMIN, send)
+        self.assertIn(f"<code>{self.STRANGER}</code>", self.session.of("SendMessage")[-1].text)
+        await self.message(self.ADMIN, text="Hello <HTN>")
+        await self.message(self.ADMIN, text="Another message without opening the button")
+        delivered = [m.text for m in self.session.of("SendMessage") if m.chat_id == self.STRANGER]
+        self.assertEqual(delivered, [texts.message_from_admin("Hello <HTN>")])
+        self.assertIn(texts.ADMIN_MESSAGE_SENT, [m.text for m in self.session.of("SendMessage")])
+
+        blocked = await self.db.create_application(self.BLOCKED_MEMBER, None, "Blocked", {})
+        await self.click(self.ADMIN, callbacks.PanelCb(view=callbacks.VIEW_DETAIL, arg=blocked.id).pack())
+        await self.click(self.ADMIN, self.button(texts.BTN_MESSAGE_VIA_BOT).callback_data)
+        with self.assertLogs("htn_bot.messaging", level="ERROR"):
+            await self.message(self.ADMIN, text="Hello")
+        self.assertEqual(self.session.of("SendMessage")[-1].text, texts.ADMIN_DELIVERY_FAILED)
+        entries, _ = await self.db.search_admin_audit(limit=10)
+        self.assertEqual([(e.action, e.target_id) for e in entries], [
+            (AuditAction.USER_MESSAGE_FAILED, self.BLOCKED_MEMBER), (AuditAction.USER_MESSAGED, self.STRANGER),
+        ])
+
+    async def test_audit_navigation_permissions_and_feedback_actions(self):
+        feedback = await self.db.create_feedback(self.MEMBER, None, "Applicant", FeedbackKind.SUGGESTION, "Test")
+        await self.click(2, callbacks.FbActionCb(action=callbacks.FB_DONE, feedback_id=feedback.id).pack())
+        await self.click(self.ADMIN, callbacks.FbActionCb(action=callbacks.FB_REPLY, feedback_id=feedback.id).pack())
+        await self.message(self.ADMIN, text="Thanks")
+        for target in range(options.PANEL_PAGE_SIZE):
+            await self.db.record_admin_action(self.ADMIN, AuditAction.USER_NOTE_ADDED, 100 + target)
+
+        await self.message(self.VIEWER, text="/start")
+        self.assertNotIn(texts.BTN_ADMIN_AUDIT, self.buttons("SendMessage"))
+        await self.message(self.ADMIN, text="/start")
+        audit = self.button(texts.BTN_ADMIN_AUDIT, "SendMessage").callback_data
+        await self.click(self.ADMIN, audit)
+        self.assertIn("۷ رویداد", self.edited()[-1])
+        await self.message(self.ADMIN, text="/audit")
+        next_page = self.button(texts.BTN_PANEL_NEXT, "SendMessage").callback_data
+        await self.click(self.ADMIN, next_page)
+        for title in ("پاسخ به پیشنهاد یا انتقاد", "بررسی پیشنهاد یا انتقاد", "ادمین: <code>2</code>"):
+            self.assertIn(title, self.edited()[-1])
+        self.session.reset()
+        await self.click(self.VIEWER, next_page)
+        await self.click(self.ADMIN, audit, chat={"id": -100, "type": "supergroup"})
+        self.assertEqual(self.alerts(), [texts.NO_PERMISSION] * 2)
+        self.assertFalse(self.edited())
+
 
 class ProfileEditTests(BotTestCase):
     async def test_member_edits_profile(self):
@@ -365,6 +593,9 @@ class BroadcastTests(BotTestCase):
         self.session.reset()
         await self.click(self.ADMIN, callbacks.BC_CONFIRM)
         self.assertFalse(self.session.of("CopyMessage"))
+        entries, total = await self.db.search_admin_audit(limit=10)
+        self.assertEqual(total, 1)
+        self.assertEqual((entries[0].actor_id, entries[0].action), (self.ADMIN, AuditAction.BROADCAST_NOW))
 
     async def test_schedule_list_cancel_and_run(self):
         await self.seed_members()
@@ -393,7 +624,9 @@ class BroadcastTests(BotTestCase):
         self.session.reset()
         await self.click(self.ADMIN, callbacks.BcSchedCb().pack())
         self.assertIn(f"#{dates.to_persian_digits(job.id)}", self.edited()[-1])
-        await self.click(self.ADMIN, callbacks.BcSchedCb(action="cancel", arg=job.id).pack())
+        cancelled_id = job.id
+        await self.click(2, callbacks.BcSchedCb(action="cancel", arg=job.id).pack())
+        await self.click(2, callbacks.BcSchedCb(action="cancel", arg=job.id).pack())
         self.assertEqual((await self.db.get_scheduled_broadcast(job.id)).status, BroadcastStatus.CANCELLED)
         self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=job.send_at + 5), 0)
 
@@ -418,6 +651,13 @@ class BroadcastTests(BotTestCase):
         self.session.reset()
         self.assertEqual(await scheduler.run_due_broadcasts(self.bot, self.db, now=job.send_at + 10), 0)  # تکراری نیست
         self.assertFalse(self.session.of("CopyMessage"))
+        entries, _ = await self.db.search_admin_audit(limit=10)
+        self.assertEqual([(entry.actor_id, entry.action, entry.target_id) for entry in entries], [
+            (self.ADMIN, AuditAction.BROADCAST_SENT, job.id),
+            (self.ADMIN, AuditAction.BROADCAST_SCHEDULED, job.id),
+            (2, AuditAction.BROADCAST_CANCELLED, cancelled_id),
+            (self.ADMIN, AuditAction.BROADCAST_SCHEDULED, cancelled_id),
+        ])
 
     async def test_missed_and_interrupted(self):
         await self.seed_members()
@@ -433,6 +673,11 @@ class BroadcastTests(BotTestCase):
         await scheduler.recover_interrupted(self.bot, self.db)
         self.assertEqual((await self.db.get_scheduled_broadcast(stuck)).status, BroadcastStatus.FAILED)
         self.assertIn("قطع", self.session.of("SendMessage")[-1].text)
+        entries, _ = await self.db.search_admin_audit(limit=10)
+        self.assertEqual([entry.action for entry in entries], [
+            AuditAction.BROADCAST_INTERRUPTED, AuditAction.BROADCAST_SCHEDULED,
+            AuditAction.BROADCAST_MISSED, AuditAction.BROADCAST_SCHEDULED,
+        ])
 
 
 class ReminderTests(BotTestCase):

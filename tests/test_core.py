@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -62,6 +63,28 @@ class DatabaseTests(unittest.TestCase):
     def test_init_is_idempotent_with_existing_db(self):
         self.run_async(self.db.init())
         self.assertIsNone(self.run_async(self.db.get_application(999)))
+
+    def test_init_migrates_legacy_applications_and_keeps_existing_rows(self):
+        path = os.path.join(self._dir.name, "legacy.db")
+        with sqlite3.connect(path) as conn:
+            conn.executescript("""
+                CREATE TABLE applications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, username TEXT,
+                    full_name TEXT, answers TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO applications(user_id, full_name, answers, status, created_at)
+                    VALUES (42, 'Legacy', '{"name":"Legacy Form"}', 'rejected', 100);
+            """)
+        conn.close()
+
+        db = Database(path)
+        self.run_async(db.init())
+        self.run_async(db.init())
+        app = self.run_async(db.get_application(1))
+        self.assertEqual((app.user_id, app.status, app.answers["name"]), (42, Status.REJECTED, "Legacy Form"))
+        self.assertIsNone(app.rejection_reason)
+        self.assertEqual(self.run_async(db.search_admin_audit(limit=5)), ([], 0))
 
 
 class SearchTests(unittest.TestCase):
